@@ -6,7 +6,8 @@ Control a **Puffco Peak Pro** from the in-game phone in GTA VI on a jailbroken P
 No dongle and no real phone in between. A [FruitBasket](https://github.com/hadobedo/FruitBasket) app.
 
 **2.0 is an entire rewrite.** It has a superior new Bluetooth engine that fixes all the known connection and disconnection
-issues of 1.x, new pages, and moving pictures.
+issues of 1.x, new pages, and moving pictures. **2.1** makes its notifications show up everywhere in the game, the TV and
+first-person inspect view included.
 
 <img src="screenshot.jpg" alt="FruitDabs on the phone in GTA VI: Home with the Puffco, its profile, battery and bowl">
 
@@ -47,9 +48,11 @@ Puffco comes back in range.
   second of another one is dropped, and the status says so. It isn't taken in the first second and a half after a Puffco connects either, when the
   press may have been meant for **Scan**. The page opens with the selector on the picture, where
   Cross does nothing.
-- When the Puffco reaches temperature the game shows a **Ready to Dab** notification and then **Cheers!**, with the phone open or put
-  away (the PS5's own popup if FruitBasket's game notifications are off).
+- When the Puffco reaches temperature the game shows a **Ready to Dab** notification and 3 seconds later **Cheers!**,
+  with the phone open or put away.
 - A battery at 15% or less gets one **Time to charge it** notification per discharge.
+- While the game hides its own display (watching the TV, or first-person inspect view), it would hold notifications back
+  and play them all afterwards. They come as the PS5's own popup then, and also if FruitBasket's game notifications are off.
 - **Scan** opens **Puffcos in Range** at once: it says it is scanning, then lists the Puffcos it heard,
   the strongest signal first, with a row to scan again. Back out without picking and the app returns to the Puffco
   in use.
@@ -112,6 +115,14 @@ Logs, over FTP: `/data/fruitbasket/apps/fruitdabs/fruitdabs.log` (the app), `bt.
 step and every device each scan heard) and `/data/fruitbasket/phoned/phoned.log` (FruitBasket).
 
 The pairing keys are kept in `puffcos.txt` in the app's folder, in plain text, readable by anything on the console.
+
+## What's new in 2.1
+
+- Notifications now show while you watch the in-game TV or look at something in first-person inspect view. The game hides
+  its own notifications there, so FruitDabs uses the PS5's popup for as long as that lasts.
+- Fixed old notifications playing one after another when you left the TV.
+- **Cheers!** comes 3 seconds after **Ready to Dab**, so each gets its own notification.
+- The L3 + Square shortcut says **Heating Up** instead of Starting.
 
 ## What's new in 2.0
 

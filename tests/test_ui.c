@@ -1,6 +1,39 @@
 // The pages on the PC: app.c against FruitBasket's desktop phone (sdk/desktop). The backend's worker isn't started
 // (FRUITDABS_TEST): this test plays it, by publishing the snapshots it would and taking the commands the presses post.
 // No Puffco, no console.
+#include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
+#include "phone.h"
+// the alerts as they go out: the game's toasts and the PS5's popups, with the limits both have
+static struct { char text[96]; double at; } pops[16], toasts[16]; static int npop, ntoast, toast_rc;
+static int test_notify(const char *m) {
+    double t = phone_now(); if (npop && t - pops[npop - 1].at < 3) return -2;
+    if (npop < 16) { snprintf(pops[npop].text, sizeof pops[0].text, "%s", m); pops[npop++].at = t; } return 0;
+}
+static int test_toast(const char *title, const char *b) {
+    (void)title; if (toast_rc) return toast_rc;
+    double t = phone_now(); if (ntoast && t - toasts[ntoast - 1].at < 2) return PHONE_TOAST_LIMITED;
+    if (ntoast < 16) { snprintf(toasts[ntoast].text, sizeof toasts[0].text, "%s", b); toasts[ntoast++].at = t; } return 0;
+}
+static int test_toasts_supported(void) { return 1; }
+// the game's toast queue: 0xffffffff shows every kind, 0xffffe2f8 is what it held at the TV
+static uint32_t feed_kinds = 0xffffffff; static uint8_t feed_shown = 1; static bool feed_gone;
+static int test_syms_ready(void) { return 1; }
+static uint64_t test_sym(const char *n) { return !strcmp(n, "FEED_MGR") ? 0x1000 : !strcmp(n, "PAD0") ? 0x3000 : 0; }
+static int test_game_read(uint64_t at, void *b, uint32_t n) {
+    uint64_t q = 0x20000;
+    if (feed_gone) return PHONE_GAME_FAULT;
+    if (at == 0x1000 && n == 8) memcpy(b, &q, 8); else if (at == q + 0x14c4 && n == 4) memcpy(b, &feed_kinds, 4);
+    else if (at == q + 0x1470 && n == 1) memcpy(b, &feed_shown, 1); else return PHONE_GAME_FAULT;
+    return 0;
+}
+#define phone_syms_ready test_syms_ready
+#define phone_sym test_sym
+#define phone_game_read test_game_read
+#define phone_notify test_notify
+#define phone_toast test_toast
+#define phone_toasts_supported test_toasts_supported
 #include "../app.c"
 #include "phone_desktop.h"
 
@@ -179,12 +212,35 @@ int main(void) {
     CHECK(S->ints[4] > 30 && S->ints[4] < 55 && !strcmp(S->texts[4], "Heating to 486°F"), "bowl: %d \"%s\"", S->ints[4], S->texts[4]); HERO_OK("while it heats"); back_ok("while it heats");
     press(EV_PUFFCO_BOOST); CHECK(cmd() == PEAK_CMD_NONE, "Boost went out before it was at temperature"); run(200);
     CHECK(!strcmp(S->rows[ROW_STATUS].title, "Not at Temperature Yet"), "Boost while it heats says \"%s\"", S->rows[ROW_STATUS].title);
+    npop = ntoast = 0;
     ED(W.state = PEAK_STATE_ACTIVE; W.heater = 252; W.cycle_start = phone_now(); W.cycle_length = 45); run(1000);
+    CHECK(npop == 0 && ntoast == 1 && !strcmp(toasts[0].text, "Ready to Dab at 486°F"), "ready: %d popups, %d toasts, \"%s\"", npop, ntoast, toasts[0].text);
     CHECK(!strcmp(S->rows[ROW_WORD].title, "Cheers!") && !strcmp(S->texts[0], " "), "up to temperature: \"%s\" \"%s\"", S->rows[ROW_WORD].title, S->texts[0]);
     CHECK(g_cheers_at > 0 && !g_alert[A_READY].until, "no Ready to Dab");
     back_ok("at temperature"); run(3600); CHECK(!strcmp(S->rows[ROW_WORD].title, " "), "the word stayed: \"%s\"", S->rows[ROW_WORD].title);
     CHECK(!strcmp(S->texts[0], "0:40") && !strcmp(S->texts[9], "READY AT 486°F"), "active: \"%s\" \"%s\"", S->texts[0], S->texts[9]);
+    CHECK(npop == 0 && ntoast == 2 && !strcmp(toasts[1].text, "Cheers!"), "cheers: %d popups, %d toasts", npop, ntoast);
+    CHECK(toasts[1].at - toasts[0].at >= 3 && toasts[1].at - toasts[0].at < 3.6, "Cheers! came %.1f s after Ready to Dab", toasts[1].at - toasts[0].at);
     CHECK(g_h.mode == HERO_ACTIVE, "hero mode %d", g_h.mode); HERO_OK("at temperature");
+    {   // a toast, and only a toast, while the game shows them; the popup alone where FruitBasket shows none
+        run(3500); npop = ntoast = 0; alert(A_SHORTCUT, "Heating Up", phone_now()); run(300);
+        CHECK(ntoast == 1 && npop == 0 && !strcmp(toasts[0].text, "Heating Up") && !g_alert[A_SHORTCUT].until, "a shortcut: %d toasts, %d popups", ntoast, npop);
+        run(3500); npop = ntoast = 0; toast_rc = PHONE_TOAST_OFF; alert(A_SHORTCUT, "Heating Up", phone_now()); run(300); toast_rc = 0;
+        CHECK(npop == 1 && ntoast == 0 && !g_alert[A_SHORTCUT].until, "with toasts off: %d popups, %d toasts", npop, ntoast);
+        run(3500); npop = ntoast = 0; toast_rc = PHONE_TOAST_BUSY; alert(A_BATTERY, "Battery at 9%", phone_now()); run(300);   // busy: it waits, as a toast
+        CHECK(npop == 0 && g_alert[A_BATTERY].until, "with toasts busy: %d popups", npop); toast_rc = 0; run(800);
+        CHECK(npop == 0 && ntoast == 1 && !g_alert[A_BATTERY].until, "then: %d popups, %d toasts", npop, ntoast);
+        // while the game holds its toasts back: the popup alone, both of a cycle's, and nothing left over for later
+        run(3500); npop = ntoast = 0; feed_kinds = 0xffffe2f8; feed_shown = 0;
+        alert(A_READY, "Ready to Dab", phone_now()); alert_in(A_CHEERS, "Cheers!", phone_now(), CHEERS_AFTER_S); run(4200);
+        CHECK(npop == 2 && ntoast == 0 && !strcmp(pops[0].text, "FruitDabs: Ready to Dab") && !strcmp(pops[1].text, "FruitDabs: Cheers!") && !g_alert[A_CHEERS].until,
+              "held back: %d popups, %d toasts", npop, ntoast);
+        feed_kinds = 0xffffffff; feed_shown = 1; run(2500); CHECK(ntoast == 0, "a held toast came later: %d", ntoast);
+        // one sign without the other, or a queue that can't be read, isn't holding back
+        feed_kinds = 0xffffe2f8; CHECK(!toasts_held(), "held by one sign alone"); feed_kinds = 0xffffffff;
+        feed_gone = true; CHECK(!toasts_held(), "held by an unreadable queue"); feed_gone = false;
+        run(1500); npop = ntoast = 0; alert(A_SHORTCUT, "Heating Up", phone_now()); run(300); CHECK(npop == 0 && ntoast == 1, "afterwards: %d popups, %d toasts", npop, ntoast);
+    }
     ED(W.state = PEAK_STATE_FADE; W.cycle_start = 0); run(500);
     CHECK(g_h.mode == HERO_DONE && !strcmp(S->rows[ROW_WORD].title, "Enjoy!") && !strcmp(S->texts[0], " "), "after the cycle: mode %d \"%s\" \"%s\"", g_h.mode, S->rows[ROW_WORD].title, S->texts[0]); HERO_OK("after the cycle");
     ED(W.state = PEAK_STATE_IDLE); run(5000);
@@ -207,7 +263,7 @@ int main(void) {
     // the shortcuts: on, the row shows the buttons' shapes (INT(0) 1) and no text
     CHECK(S->ints[0] == 0, "shapes while off: %d", S->ints[0]);
     press(EV_PUFFCO_SHORTCUT); run(100);
-    CHECK((S->ints[0] == 1 && !strcmp(S->texts[2], " ")) || (S->ints[0] == 0 && !strcmp(S->texts[2], "Not available")), "shortcuts on: %d \"%s\"", S->ints[0], S->texts[2]);
+    CHECK(S->ints[0] == 1 && !strcmp(S->texts[2], " "), "shortcuts on: %d \"%s\"", S->ints[0], S->texts[2]);
     press(EV_PUFFCO_SHORTCUT); run(100); CHECK(!strcmp(S->texts[2], "Off") && S->ints[0] == 0, "and off: \"%s\" %d", S->texts[2], S->ints[0]);
     ED(W.dabs = 1236); run(1500);
     CHECK(!strcmp(S->texts[0], "1,236") && !strcmp(S->texts[6], "2") && !strcmp(S->texts[4], "2") && !strcmp(S->texts[7], "1 Day"),

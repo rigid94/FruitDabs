@@ -174,29 +174,50 @@ static void wrap_em(char *out, size_t cap, const char *src, int max, int maxl) {
     }
 }
 
-// ---- alerts: GTA's own toast, or the PS5's popup where FruitBasket shows no game toasts. One of each kind may wait:
-// the host takes one toast every 2 seconds, from all apps together.
+// ---- alerts: GTA's own toast, or the PS5's popup when a toast wouldn't be seen. While the game hides its own display
+// (watching the TV, for one) it takes toasts, draws none, and plays them all afterwards: toasts_held() sees that. One of
+// each kind may wait: the host takes one toast every 2 seconds, from all apps together, and the PS5's popup one every
+// 3 seconds from this app.
 enum { A_READY, A_CHEERS, A_BATTERY, A_SHORTCUT, A_N };
-static struct { char text[64]; double until, next; } g_alert[A_N];
-static void alert(int k, const char *text, double now) {
-    snprintf(g_alert[k].text, sizeof g_alert[k].text, "%s", text); g_alert[k].until = now + 8; g_alert[k].next = 0;
+#define CHEERS_AFTER_S 3.2               // "Cheers!" comes this long after "Ready to Dab": past the popup's 3 seconds
+static struct { char text[64]; double until, next; bool popup; } g_alert[A_N];   // popup: it goes there, not to a toast
+static void alert_in(int k, const char *text, double now, double wait) {
+    snprintf(g_alert[k].text, sizeof g_alert[k].text, "%s", text); g_alert[k].next = now + wait; g_alert[k].until = g_alert[k].next + 8;
+    g_alert[k].popup = false;
 }
-// true: said. false: the host has another one on its way, ask again shortly.
-static bool alert_send(const char *b) {
-    int r = phone_toasts_supported() ? phone_toast(APP_NAME, b) : PHONE_TOAST_OFF;
-    if (r == PHONE_TOAST_LIMITED || r == PHONE_TOAST_BUSY) return false;
-    if (r != 0) {
-        char m[80]; snprintf(m, sizeof m, APP_NAME ": %s", b);
-        if (phone_notify(m) == -2) return false;                 // its own limit: one every 3 seconds
+static void alert(int k, const char *text, double now) { alert_in(k, text, now, 0); }
+// true: the game is holding its toasts back. Its queue (FEED_MGR) has a word of the kinds it shows now, a bit each, at
+// +0x14c4, and the same as a byte each from +0x1464; a toast is kind 12. Recorded on 01.002.001 at the TV: both went to 0
+// for toasts on the way in and back to 1 on the way out, when the held ones played. Read only. Both have to say it;
+// anything unreadable is "no".
+#define TOAST_KIND 12
+static uint64_t g_feed_addr;              // the address of the pointer to the queue in this game, 0: not known (yet)
+static bool toasts_held(void) {
+    uint64_t q = 0; uint32_t kinds = 0; uint8_t shown = 1;
+    if (!g_feed_addr && phone_syms_ready()) g_feed_addr = phone_sym("FEED_MGR");
+    if (!g_feed_addr || phone_game_read(g_feed_addr, &q, sizeof q) || !q) return false;
+    if (phone_game_read(q + 0x14c4, &kinds, sizeof kinds) || phone_game_read(q + 0x1464 + TOAST_KIND, &shown, 1)) return false;
+    return !(kinds >> TOAST_KIND & 1) && !shown;
+}
+// true: said. false: the place it goes to is taken just now, ask again shortly.
+static bool alert_send(int k) {
+    const char *b = g_alert[k].text;
+    if (!g_alert[k].popup && toasts_held()) { g_alert[k].popup = true; phone_log("alert: %s (no toast: the game holds them back now)", b); }
+    if (!g_alert[k].popup) {
+        int r = phone_toasts_supported() ? phone_toast(APP_NAME, b) : PHONE_TOAST_OFF;
+        if (r == PHONE_TOAST_LIMITED || r == PHONE_TOAST_BUSY) return false;
+        if (r == 0) { phone_log("alert: %s (toast)", b); return true; }
+        g_alert[k].popup = true;                                 // (FruitBasket shows no toasts)
     }
-    phone_log("alert: %s (%s)", b, r == 0 ? "toast" : "PS5 popup");
-    return true;
+    char m[80]; snprintf(m, sizeof m, APP_NAME ": %s", b);
+    int r = phone_notify(m); if (r == -2) return false;          // (-2: its own limit)
+    phone_log("alert: %s (PS5 popup%s)", b, r ? " failed" : ""); return true;
 }
 static void alerts_tick(double now) {
     for (int k = 0; k < A_N; k++) {
         if (!g_alert[k].until || now < g_alert[k].next) continue;
-        if (k == A_CHEERS && g_alert[A_READY].until) continue;    // (it comes right after "Ready to Dab", never before it)
-        if (now > g_alert[k].until || alert_send(g_alert[k].text)) g_alert[k].until = 0;
+        if (k == A_CHEERS && g_alert[A_READY].until) continue;    // (it comes after "Ready to Dab", never before it)
+        if (now > g_alert[k].until || alert_send(k)) g_alert[k].until = 0;
         else g_alert[k].next = now + 0.5;
     }
 }
@@ -235,7 +256,7 @@ static void shortcut_tick(const peak_snapshot *s, double now) {
     if (!on) alert(A_SHORTCUT, "Not Connected to the Puffco", now);
     else if (does == SC_START) {
         if (heating) alert(A_SHORTCUT, "Already Heating", now);
-        else { phone_log("shortcut: starting a cycle"); post(PEAK_CMD_START); alert(A_SHORTCUT, "Starting", now); }
+        else { phone_log("shortcut: starting a cycle"); post(PEAK_CMD_START); alert(A_SHORTCUT, "Heating Up", now); }
     } else if (does == SC_STOP) {
         if (!heating) alert(A_SHORTCUT, "Not Heating", now);
         else { phone_log("shortcut: stopping the cycle"); post(PEAK_CMD_STOP); g_stop_at = now; alert(A_SHORTCUT, "Stopped", now); }
@@ -1059,7 +1080,7 @@ void app_tick(double now) {
         float c = heat_target(&s);
         if (c > 1) { char t[16]; temp_text(t, sizeof t, c, true); snprintf(b, sizeof b, "Ready to Dab at %s", t); }
         else snprintf(b, sizeof b, "Ready to Dab");
-        alert(A_READY, b, now); alert(A_CHEERS, "Cheers!", now); g_cheers_at = now;
+        alert(A_READY, b, now); alert_in(A_CHEERS, "Cheers!", now, CHEERS_AFTER_S); g_cheers_at = now;
     }
     // a Start the Puffco said yes to without heating: in pairing mode it does that
     static unsigned failed; static bool failed_known;
@@ -1141,7 +1162,7 @@ void app_event(int ev) {
         if (g_start_at) { g_start_at = 0; phone_log("Start dropped: the phone was put away"); }
         return;
     }
-    if (ev == PHONE_EV_GAME) { g_pad_addr = 0; g_pad_known = -1; g_chord = 0; return; }   // another game process: ask again
+    if (ev == PHONE_EV_GAME) { g_feed_addr = 0; g_pad_addr = 0; g_pad_known = -1; g_chord = 0; return; }   // another game process: ask again
     if (ev == PHONE_EV_TEXT) { if (g_rename) rename_typed(now); else ed_named(); return; }
     if (ev == EV_LOOK_NOP) return;                               // (the places where Cross does nothing)
     // Once a Puffco was picked from the list, the phone may send its row again with every Cross on the other pages. Nobody
