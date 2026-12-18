@@ -1,7 +1,7 @@
 #!/bin/sh
 # sh tools/preview.sh: build/preview/p<N>.html, FruitBasket's own preview of every page (FRUITBASKET as in wsl-build.sh)
 cd "$(dirname "$0")/.." || exit 1
-export FRUITBASKET="${FRUITBASKET:-$(cd .. && pwd)/fruitbasket-0.3.0}"
+export FRUITBASKET="${FRUITBASKET:-$(cd .. && pwd)/fruitbasket-v0.3.3-official}"
 make layout >/dev/null || exit 1
 mkdir -p build/preview
 for p in 0 1 2 3 4 5 6 7; do
