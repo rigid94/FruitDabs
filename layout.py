@@ -70,7 +70,7 @@ look.icon = icon
 
 # The home icon (our own drawing): the phone's tile, and what the game puts on the app's toasts. glyph: until it loads.
 ICON = os.path.join(HERE, 'icon.png')   # tools/make_icon.py draws it
-app = App(name='FruitDabs', slug='fruitdabs', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='2.1.2', author='rigid94',
+app = App(name='FruitDabs', slug='fruitdabs', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='2.1.3', author='rigid94',
           description="Run a Puffco Peak Pro from the phone, over the PS5's own Bluetooth",
           # About page: the game's text runs wider than the preview's, so every line here is kept short
           about=dict(by='by rigid94',

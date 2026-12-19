@@ -1,10 +1,10 @@
 # python3 tools/hero_sheet.py <dir of build/host/hero_preview's files> <out.png>: its pictures on one sheet, and a check
-# of the BC7 encoder against FruitBasket's decoder (FRUITBASKET: its source, by default ../fruitbasket-v0.3.3-official).
+# of the BC7 encoder against FruitBasket's decoder (FRUITBASKET: its source, by default ../fruitbasket-v0.3.4-official).
 import glob, os, sys
 import numpy as np
 from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '..', '..', 'fruitbasket-v0.3.3-official'), 'sdk', 'layout'))
+sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '..', '..', 'fruitbasket-v0.3.4-official'), 'sdk', 'layout'))
 from phonekit import picture
 d, out = sys.argv[1], sys.argv[2]
 def raw(f): return np.frombuffer(open(f, 'rb').read(), np.uint8).reshape(256, 256, 4)

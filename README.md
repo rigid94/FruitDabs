@@ -116,6 +116,10 @@ step and every device each scan heard) and `/data/fruitbasket/phoned/phoned.log`
 
 The pairing keys are kept in `puffcos.txt` in the app's folder, in plain text, readable by anything on the console.
 
+## What's new in 2.1.3
+
+- Rebuilt on FruitBasket 0.3.4.
+
 ## What's new in 2.1.2
 
 - **Puffcos in Range** opens with the selector on its first row, so the D-pad works at once.
@@ -247,7 +251,7 @@ GTA VI phone -- FruitBasket (phoned) --UDP-- FruitDabs --USB--> PS5 Bluetooth ch
 
 ## Building
 
-Needs FruitBasket's source (v0.3.3) next to this folder as `../FruitBasket`, or `FRUITBASKET` set to it, the
+Needs FruitBasket's source (v0.3.4) next to this folder as `../FruitBasket`, or `FRUITBASKET` set to it, the
 [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) v0.50, clang/lld 18, and Python 3 with numpy and Pillow.
 The emoji are drawn at build time from the Noto Color Emoji font on the build machine (Debian / Ubuntu:
 `fonts-noto-color-emoji` and `unicode-data`).
@@ -260,7 +264,7 @@ make ui-test    the pages' tests, and build/hero/sheet.png
 ```
 
 On Windows, in WSL: `sh wsl-build.sh release` (it looks for the SDK in `/opt/ps5-payload-sdk` and FruitBasket in
-`../fruitbasket-v0.3.3-official`). `build.ps1` runs the same targets in Docker.
+`../fruitbasket-v0.3.4-official`). `build.ps1` runs the same targets in Docker.
 
 ## What is in here
 
