@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HE
 from phonekit import App, look
 from phonekit.look import pt
 from phonekit.ui import *
+from phonekit.game import drop, named, set_bool
 from PIL import Image, ImageDraw
 
 TITLES = {0: 'FruitDabs', 1: 'Profiles', 2: 'Lights', 3: 'Stats', 4: 'Puffcos in Range', 5: 'Edit Profile', 6: 'Color'}
@@ -69,7 +70,7 @@ look.icon = icon
 
 # The home icon (our own drawing): the phone's tile, and what the game puts on the app's toasts. glyph: until it loads.
 ICON = os.path.join(HERE, 'icon.png')   # tools/make_icon.py draws it
-app = App(name='FruitDabs', slug='fruitdabs', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='2.1.1', author='rigid94',
+app = App(name='FruitDabs', slug='fruitdabs', glyph='APP_ICON_AI_ASSISTANT_SMALL', icon=ICON, version='2.1.2', author='rigid94',
           description="Run a Puffco Peak Pro from the phone, over the PS5's own Bluetooth",
           # About page: the game's text runs wider than the preview's, so every line here is kept short
           about=dict(by='by rigid94',
@@ -346,6 +347,12 @@ def stats():
                                  row1, row2, section('SEC_SDev', 'Puffco and App'), dev,
                                  small('TXT_SNote', 'Hold L3 and one of them for a second, phone away: start, stop, boost.')], LP(), padding=0)
 
+def first_row_stays(rows, name):
+    """A list whose first row always shows (app.c never sends none). On entering a page the selector goes to its first
+    button that cannot be hidden; list_view's rows all can, so on a page that is only a list it went nowhere."""
+    r = named([rows], name + '_R0'); drop(r, 'BindingSet'); set_bool(r, 'Visible', True)
+    return rows
+
 
 @app.page(4)
 def choose():
@@ -364,9 +371,8 @@ def choose():
                 label('TXT_Chevron', '\u203a', 'WIDGET_HEADER_TEXT', LP(ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 28, 0)), color=look.GRAY, size=size + 8),
                 label('TXT_Sub', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_STRETCH', va='VALIGN_TOP', m=(x, h // 2 + 2, 64, 0)), color=look.GRAY, size=28,
                       binding=bind_text(r.subtitle), ellipsis=True)]
-    rows = list_view('LIST_Puffcos', rows=7, focus_events=False, bg=look.CELL, focus_bg=look.HILITE, sub_color=look.GRAY,
-                     empty='Scanning...', row=row)
-    return stack('STACK_Choose', [look.section('SEC_Choose', 'Puffcos in Range'), rows], LP(), padding=0)
+    rows = list_view('LIST_Puffcos', rows=7, focus_events=False, bg=look.CELL, focus_bg=look.HILITE, sub_color=look.GRAY, row=row)
+    return stack('STACK_Choose', [look.section('SEC_Choose', 'Puffcos in Range'), first_row_stays(rows, 'LIST_Puffcos')], LP(), padding=0)
 
 
 @app.page(5)
