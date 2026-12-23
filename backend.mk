@@ -23,6 +23,7 @@ PUFFCO_SRC := \
 	puffco/peak_lorax.c \
 	puffco/peak_device.c \
 	puffco/peak_light.c \
+	puffco/peak_bright.c \
 	puffco/peak_store.c \
 	puffco/peak_link.c \
 	puffco/peak_session.c

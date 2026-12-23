@@ -241,7 +241,7 @@ static void a_full_poll(void)
     peak_snapshot *s = &b.snap;
 
     CHECK_EQ(bench_poll(&b), 0);
-    CHECK_EQ(s->have, 0x1FFF); /* every field there is */
+    CHECK_EQ(s->have, 0x1BFFF); /* every field there is, but the time to full: it isn't charging */
     CHECK(s->battery == 73.0f);
     CHECK_EQ(s->charge, 3);
     CHECK_EQ(s->state, PEAK_STATE_IDLE);

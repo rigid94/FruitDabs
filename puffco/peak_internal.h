@@ -144,11 +144,27 @@ int peak_write_stealth(peak_lorax *lx, bool on);
 int peak_write_lantern(peak_lorax *lx, bool on);
 int peak_write_brightness(peak_lorax *lx, const uint8_t v[4]);
 
+/* How long the present state has lasted, and how long it will in all, in seconds. */
+int peak_read_cycle(peak_lorax *lx, float *elapsed, float *total);
+/* Onto the cycle that runs. They add up, so each goes out once. */
+int peak_add_heat(peak_lorax *lx, float celsius);
+int peak_add_time(peak_lorax *lx, float seconds);
+int peak_read_lantern_left(peak_lorax *lx, float *seconds);
+int peak_write_lantern_time(peak_lorax *lx, float seconds);
+int peak_read_charge_limit(peak_lorax *lx, peak_snapshot *s);
+int peak_write_charge_limit(peak_lorax *lx, float percent);
+int peak_read_ready_mode(peak_lorax *lx, peak_snapshot *s);
+int peak_write_ready_mode(peak_lorax *lx, int n); /* -1: off */
+
 int peak_read_profile(peak_lorax *lx, int n, peak_profile *out);
 /* BT_ERR_PARAM for a profile outside 0 to 3, an empty name, a NaN. */
 int peak_write_profile_name(peak_lorax *lx, int n, const char *name);
 int peak_write_profile_temp(peak_lorax *lx, int n, float celsius);
 int peak_write_profile_time(peak_lorax *lx, int n, float seconds);
+/* What a boost adds to profile n. Into p's boost fields only; a refusal by
+ * the device is an answer too: 0, with no_boost set. */
+int peak_read_boost(peak_lorax *lx, int n, peak_profile *p);
+int peak_write_boost(peak_lorax *lx, int n, float celsius, float seconds);
 
 /* ---- lights ----------------------------------------------------------------------------- */
 
@@ -268,6 +284,30 @@ peak_outcome peak_link_pick(peak_link *l, const peak_found *pick);
  * are PEAK_CHOICE. */
 peak_outcome peak_link_connect(peak_link *l);
 void peak_link_close(peak_link *l);
+
+/* ---- Extra Bright: peak_bright.c ------------------------------------------------ */
+
+#define PEAK_BRIGHT_DEVICES 8
+
+typedef struct peak_bright_device {
+    uint8_t address[6];
+    bool on;
+    struct {
+        uint8_t n; /* 0: nothing kept */
+        peak_rgb run[PEAK_RUN_MAX];
+    } was[PEAK_LIGHTS]; /* the colours chosen, for lights that were given paler ones */
+} peak_bright_device;
+
+typedef struct peak_bright {
+    int count;
+    peak_bright_device device[PEAK_BRIGHT_DEVICES];
+} peak_bright;
+
+peak_rgb peak_brighter(peak_rgb c);
+/* NULL: none, and make was false. */
+peak_bright_device *peak_bright_of(peak_bright *b, const uint8_t address[6], bool make);
+void peak_bright_load(peak_bright *b, const char *path); /* no file, or a bad one: empty */
+bool peak_bright_save(const peak_bright *b, const char *path);
 
 /* ---- the session -------------------------------------------------------------------------------- */
 

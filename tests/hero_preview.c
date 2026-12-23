@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     const uint8_t c[3] = { 255, 80, 0 }; uint8_t w[3]; float h, s, v;
     pic_dot(c, true, dot); put(dir, "dot_ring.bc7", dot, sizeof dot);
     pic_dot(c, false, dot); put(dir, "dot.bc7", dot, sizeof dot);
-    hsv_rgb(280, 0.8f, 0.9f, w); pic_wheel(rgba, 280, 0.8f, w, 1.0); put(dir, "wheel.rgba", rgba, sizeof rgba);
+    pal_rgb(1, 5, w); static const uint8_t my[3][3] = { { 255, 120, 40 }, { 90, 200, 160 }, { 200, 60, 255 } }; pic_palette(rgba, 5, 1, 1, w, my, 3); put(dir, "palette.rgba", rgba, sizeof rgba);
     static const int vals[14] = { 3, 7, 0, 5, 9, 4, 2, 6, 11, 8, 0, 5, 7, 4 };
     memset(rgba, 0, sizeof rgba);
     pic_chart(rgba, vals, 14, 5.1f, 1.0f); put(dir, "chart.rgba", rgba, sizeof rgba);

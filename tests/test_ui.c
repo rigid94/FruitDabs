@@ -28,6 +28,33 @@ static int test_game_read(uint64_t at, void *b, uint32_t n) {
     else if (at == q + 0x1470 && n == 1) memcpy(b, &feed_shown, 1); else return PHONE_GAME_FAULT;
     return 0;
 }
+// FruitBasket's claims (the desktop phone has none): who else has Bluetooth, and what phone_claim answers next
+static char chip_user[32]; static bool chip_ours; static int chip_errors, chip_claims;
+static const char *test_holder(const char *w) { return strcmp(w, "bluetooth") ? "?" : chip_user; }
+static int test_claim(const char *w) {
+    chip_claims++; if (chip_errors) { chip_errors--; return -1; }
+    if (strcmp(w, "bluetooth") || chip_user[0]) return 1;
+    chip_ours = true; return 0;
+}
+static void test_release(const char *w) { if (!strcmp(w, "bluetooth")) chip_ours = false; }
+// the settings, kept as the console keeps them (the desktop phone forgets them)
+static struct { char key[64]; int v; } prefs_[32]; static int nprefs_;
+static int test_pref_int(const char *k, int d) { for (int i = 0; i < nprefs_; i++) if (!strcmp(prefs_[i].key, k)) return prefs_[i].v; return d; }
+static int test_pref_set_int(const char *k, int v) {
+    int i = 0; while (i < nprefs_ && strcmp(prefs_[i].key, k)) i++;
+    if (i == nprefs_) { if (nprefs_ == 32) return -1; snprintf(prefs_[nprefs_++].key, sizeof prefs_[0].key, "%s", k); }
+    prefs_[i].v = v; return 0;
+}
+static char pref_text_[128];                                     // (the one text setting there is: My Colors)
+static void test_pref_text(const char *k, char *b, size_t n, const char *d) { (void)k; snprintf(b, n, "%s", pref_text_[0] ? pref_text_ : d); }
+static int test_pref_set_text(const char *k, const char *v) { (void)k; snprintf(pref_text_, sizeof pref_text_, "%s", v); return 0; }
+#define phone_pref_text test_pref_text
+#define phone_pref_set_text test_pref_set_text
+#define phone_pref_int test_pref_int
+#define phone_pref_set_int test_pref_set_int
+#define phone_holder test_holder
+#define phone_claim test_claim
+#define phone_release test_release
 #define phone_syms_ready test_syms_ready
 #define phone_sym test_sym
 #define phone_game_read test_game_read
@@ -66,6 +93,7 @@ static void online(void) {
         for (int i = 0; i < PEAK_PROFILES; i++) {
             s->profiles[i].valid = true; snprintf(s->profiles[i].name, sizeof s->profiles[i].name, "%s", names[i]);
             s->profiles[i].temp = 232 + 10 * i; s->profiles[i].time = 30 + 15 * i;
+            s->profiles[i].has_boost = true; s->profiles[i].boost_temp = 10 / 1.8f; s->profiles[i].boost_time = 15;
             s->lights[i].readable = true; s->lights[i].steady = i != 3; s->lights[i].colour = to_rgb(cols[i]);
             // lights that play 32 colours: one colour all through, and for profile 4 a run of the Puffco app's
             s->lights[i].played = 32;
@@ -115,7 +143,7 @@ static void back_ok(const char *when) {
 }
 
 int main(void) {
-    remove("history.txt");
+    remove("history.txt"); remove("profiles.txt");
     desktop_caps(~0u);
     desktop_start();
     desktop_phone(1, 1, 1);
@@ -246,9 +274,26 @@ int main(void) {
     ED(W.state = PEAK_STATE_IDLE); run(5000);
     CHECK(g_h.mode == HERO_IDLE && !strcmp(S->texts[0], " "), "back at rest: mode %d \"%s\"", g_h.mode, S->texts[0]);
     ED(W.state = PEAK_STATE_ACTIVE); run(300); press(EV_PUFFCO_BOOST); CHECK(cmd() == PEAK_CMD_BOOST && g_boost_at > 0, "Boost at temperature");
+    // more heat and time in the middle of a dab: only then, and Home says when they work
+    CHECK(S->rows[ROW_LIVE].value == 1 && !strcmp(S->rows[ROW_LIVE].title, "+10°F"), "more: %d \"%s\"", S->rows[ROW_LIVE].value, S->rows[ROW_LIVE].title);
+    press(EV_PUFFCO_ADDHEAT); CHECK(cmd() == PEAK_CMD_ADD_HEAT && near_(C.temp, 10 / 1.8f, 0.01f), "more heat: %.2f", C.temp);
+    press(EV_PUFFCO_ADDTIME); CHECK(cmd() == PEAK_CMD_ADD_TIME && C.time == 10, "more time: %.1f", C.time);
+    ED(W.cycle_start = phone_now() - 20; W.cycle_length = 60; W.cycle_told = true); run(3000); CHECK(!strcmp(S->texts[0], "0:37") || !strcmp(S->texts[0], "0:36"), "the countdown: \"%s\"", S->texts[0]);
+    ED(W.state = PEAK_STATE_PREHEAT); run(200); CHECK(S->rows[ROW_LIVE].value == 0, "gray before it is hot");
+    press(EV_PUFFCO_ADDHEAT); press(EV_PUFFCO_ADDTIME); CHECK(cmd() == PEAK_CMD_NONE && has(S->rows[ROW_STATUS].title, "Not at Temperature"), "sent before it was hot: \"%s\"", S->rows[ROW_STATUS].title);
+    ED(W.state = PEAK_STATE_ACTIVE); run(5000);
     press(EV_PUFFCO_STOP); CHECK(cmd() == PEAK_CMD_STOP, "Stop");
     ED(W.state = PEAK_STATE_IDLE); run(300);
     CHECK(g_h.mode == HERO_IDLE, "a stopped cycle got the burst (mode %d)", g_h.mode);
+    {   // the line under the battery
+#define LINE(want, ...) do { ED(__VA_ARGS__); run(200); CHECK(!strcmp(S->texts[1], want), "the battery's line: \"%s\", not \"%s\"", S->texts[1], want); } while (0)
+        unsigned have = W.have;
+        LINE("On Battery", W.charge = 3);
+        LINE("17 Dabs Left", W.have |= PEAK_HAVE_DABS_LEFT; W.dabs_left = 17.4f); LINE("1 Dab Left", W.dabs_left = 0.8f); LINE("0 Dabs Left", W.dabs_left = 0.2f);
+        LINE("Charging", W.charge = 0); LINE("Full in 45 Min", W.have |= PEAK_HAVE_TO_FULL; W.to_full = 2700); LINE("Full in 1 h 5 min", W.to_full = 3900);
+        LINE("Full in 2 Hours", W.to_full = 7190); LINE("Charging", W.to_full = 0); LINE("Full", W.charge = 2);
+        LINE("At Its Limit", W.have |= PEAK_HAVE_CHARGE_LIMIT; W.charge_limit = 80); LINE("On Battery", W.charge = 3; W.have = have);
+    }
     {   // no frames while another page is up
         page(PG_STATS);
         const void *was = S->pictures[PIC_HERO].data; uint8_t first[64]; memcpy(first, g_h.bc7, sizeof first);
@@ -282,13 +327,13 @@ int main(void) {
     press(EV_PUFFCO_UNITS); run(100); CHECK(!strcmp(S->texts[5], "°C"), "units: \"%s\"", S->texts[5]);
     press(EV_PUFFCO_UNITS); run(100);
 
-    // ---- Profiles: the editor, and the wheel for its colour
+    // ---- Profiles: the editor, and the palette for its colour
     page(PG_PROFILES);
     press(EV_PUFFCO_EDIT); run(100);
     CHECK(S->page == PG_EDIT && g_ed.open && g_ed.i == 1, "the editor: page %d, profile %d", S->page, g_ed.i);
     CHECK(has(S->texts[0], "2: A very") && !strcmp(S->texts[1], "468°F") && !strcmp(S->texts[4], "0:45") && !strcmp(S->texts[6], "Orange"),
           "editor: \"%s\" \"%s\" \"%s\" \"%s\"", S->texts[0], S->texts[1], S->texts[4], S->texts[6]);
-    CHECK(!strcmp(S->texts[5], "Profile 2 of 4, In Use~n~No Changes") && S->ints[5] == 2, "editor head: \"%s\" %d", S->texts[5], S->ints[5]);
+    CHECK(!strcmp(S->texts[5], "Profile 2 of 8, In Use~n~No Changes") && S->ints[5] == 2, "editor head: \"%s\" %d", S->texts[5], S->ints[5]);
     // its light's mood: stepped through, nothing written until Save; the dot plays the one chosen
     CHECK(!strcmp(S->texts[7], "Off") && !moves(PIC_DOT0 + 1, 600), "mood at first: \"%s\"", S->texts[7]);
     press(EV_PUFFCO_EMOOD); run(100);
@@ -302,16 +347,76 @@ int main(void) {
     press(EV_PUFFCO_ETEMP); run(100); CHECK(!strcmp(S->texts[1], "475°F"), "temperature up: \"%s\"", S->texts[1]);
     press(EV_PUFFCO_ETIME | PHONE_EV_LEFT); run(100); CHECK(!strcmp(S->texts[4], "0:40"), "time down: \"%s\"", S->texts[4]);
     press(EV_PUFFCO_ECOLOR); run(400);
-    CHECK(S->page == PG_COLOR && g_col.open, "the wheel: page %d", S->page);
-    CHECK(has(S->texts[1], "'s Light") && !strcmp(S->texts[0], "Orange"), "wheel: \"%s\" \"%s\"", S->texts[1], S->texts[0]);
-    for (int q = 0; q < 4; q++) CHECK(S->pictures[PIC_ART0 + q].data != NULL, "wheel quarter %d not painted", q);
-    press(EV_PUFFCO_PRESET); run(100); CHECK(!strcmp(S->texts[0], "Yellow"), "next preset: \"%s\"", S->texts[0]);
-    press(EV_PUFFCO_HUE); run(100); CHECK(!strcmp(S->texts[0], "Custom") && !strcmp(S->texts[6], "50°"), "hue: \"%s\" \"%s\"", S->texts[0], S->texts[6]);
-    press(EV_PUFFCO_SAT | PHONE_EV_LEFT); run(100); CHECK(!strcmp(S->texts[7], "95%"), "saturation: \"%s\"", S->texts[7]);
+    CHECK(S->page == PG_COLOR && g_col.open, "the palette: page %d", S->page);
+    CHECK(has(S->texts[1], "'s Light") && !strcmp(S->texts[0], "Orange"), "palette: \"%s\" \"%s\"", S->texts[1], S->texts[0]);
+    for (int q = 0; q < 4; q++) CHECK(S->pictures[PIC_ART0 + q].data != NULL, "palette quarter %d not painted", q);
+    {   // the frame: Left / Right along a row (round its ends), Up / Down by the selector itself (focus events, no press)
+        const int pf[] = { EV_PUFFCO_PF0, EV_PUFFCO_PF1, EV_PUFFCO_PF2, EV_PUFFCO_PF3, EV_PUFFCO_PF4, EV_PUFFCO_PF5 };
+        press(EV_PUFFCO_PP0); run(100); CHECK(!strcmp(S->texts[0], "Yellow") && !strcmp(S->texts[6], "47°"), "right: \"%s\" \"%s\"", S->texts[0], S->texts[6]);
+        desktop_event(EV_PUFFCO_PF1); run(100); CHECK(!strcmp(S->texts[0], "Light Yellow"), "down: \"%s\"", S->texts[0]);
+        desktop_event(EV_PUFFCO_PF3); run(100); CHECK(!strcmp(S->texts[0], "Dim Yellow") && !strcmp(S->texts[5], "65%"), "a dim row: \"%s\" \"%s\"", S->texts[0], S->texts[5]);
+        for (int i = 0; i < 3; i++) press(EV_PUFFCO_PP3 | PHONE_EV_LEFT);
+        run(100); CHECK(!strcmp(S->texts[0], "Dim Pink") && g_col.col == PAL_COLS - 1, "left round the end: \"%s\"", S->texts[0]);
+        press(EV_PUFFCO_PP3); run(100); CHECK(!strcmp(S->texts[0], "Dim Red"), "and right again: \"%s\"", S->texts[0]);
+        run(1000);
+        CHECK(g_col.col_shown == g_col.col && g_col.row_shown == g_col.row, "the frame didn't arrive: %.2f %.2f", g_col.col_shown, g_col.row_shown);
+        // every colour comes through whole, whether it is taken from the palette or brought along to the rows below it
+        for (int r = 0; r < PAL_ROWS; r++) {
+            desktop_event(pf[r]);
+            for (int c = 0; c < PAL_COLS; c++) {
+                uint8_t want[3], got[3]; char nm[32]; int fr = -1, fc = -1; pal_rgb(r, c, want); pal_name(r, c, nm, sizeof nm);
+                g_col.on = g_col.moved = true; g_col.row = r; g_col.col = c; pal_leave(); col_rgb(got);
+                CHECK(!g_col.on && !memcmp(want, got, 3), "%s: %d %d %d became %d %d %d", nm, want[0], want[1], want[2], got[0], got[1], got[2]);
+                CHECK(pal_find(want, &fr, &fc) && fr == r && fc == c, "%s is in the palette twice (%d %d)", nm, fr, fc);
+                CHECK(text_em(nm) <= EM(400, T17), "%s is too long for its row", nm);
+                if (!r && peak_colour_find(to_rgb(want)) >= 0) CHECK(!strcmp(nm, peak_colour_name(peak_colour_find(to_rgb(want)))), "%s has another name as a preset", nm);
+            }
+        }
+        for (int i = 0; i < PEAK_COLOURS - 1; i++) { uint8_t c[3]; int r, k;   // (not White)
+            from_rgb(peak_colour_value(i), c); CHECK(pal_find(c, &r, &k) && r == 0, "%s is not in the top row", peak_colour_name(i)); }
+    }
+    {   // My Colors: a free place takes the colour there is, Cross on it again picks it, the row at the bottom adds and removes
+        press(EV_PUFFCO_PP0); desktop_event(EV_PUFFCO_PF6); run(100);
+        g_col.col = 0; g_dirty = true; run(100); char was[40]; snprintf(was, sizeof was, "%s", S->texts[0]);
+        CHECK(!g_my.n && !strncmp(was, "Add ", 4) && !strcmp(S->rows[ROW_MINE].title, "Add"), "a free place: \"%s\"", was);
+        press(EV_PUFFCO_PC6); run(100); CHECK(g_my.n == 1 && S->page == PG_COLOR && !strcmp(S->texts[0], was + 4) && !strcmp(S->rows[ROW_MINE].title, "Remove"), "added: %d \"%s\"", g_my.n, S->texts[0]);
+        press(EV_PUFFCO_PP6); press(EV_PUFFCO_PC6); run(100); CHECK(g_my.n == 1 && g_col.col == 0, "the same twice: %d", g_my.n);
+        desktop_event(EV_PUFFCO_PFOFF); press(EV_PUFFCO_CMINE); run(100); CHECK(!g_my.n && !strcmp(S->rows[ROW_MINE].title, "Add"), "taken out: %d", g_my.n);
+        for (int i = 0; i < 13; i++) { press(EV_PUFFCO_HUE); press(EV_PUFFCO_CMINE); }
+        uint8_t last[3]; col_rgb(last);
+        CHECK(g_my.n == PAL_COLS && my_find(last) == PAL_COLS - 1, "the oldest make room: %d", g_my.n);
+        uint8_t all[sizeof g_my.c]; memcpy(all, g_my.c, sizeof all); memset(&g_my, 0, sizeof g_my); my_load();
+        CHECK(g_my.n == PAL_COLS && !memcmp(all, g_my.c, sizeof all), "read back from the settings: %d", g_my.n);
+        for (unsigned i = 0; i < 40000; i++) { uint8_t c[3] = { (uint8_t)(i * 7), (uint8_t)(i * 31 >> 3), (uint8_t)(i * 13 >> 5) }, o[3]; if (c[0] < 30 && c[1] < 30 && c[2] < 30) continue;
+            col_set(c); hsv_rgb(g_col.h, g_col.s, g_col.v, o); if (memcmp(c, o, 3)) { CHECK(0, "#%02X%02X%02X became #%02X%02X%02X", c[0], c[1], c[2], o[0], o[1], o[2]); break; } }
+        // picked from there, like any other
+        press(EV_PUFFCO_CCANCEL); run(200); press(EV_PUFFCO_ECOLOR); run(600); desktop_event(EV_PUFFCO_PF6); g_col.col = 3; press(EV_PUFFCO_PC6); run(200);
+        CHECK(S->page == PG_EDIT && g_ed.color && !memcmp(g_ed.rgb, g_my.c[3], 3), "picked: page %d", S->page);
+        g_ed.color = false; phone_pref_set_text("my_colors", "FF0000zz"); my_load(); CHECK(g_my.n == 1, "a bad setting: %d", g_my.n);
+        phone_pref_set_text("my_colors", ""); my_load(); press(EV_PUFFCO_ECOLOR); run(400);
+    }
     desktop_event(PHONE_EV_PAGE(PG_PROFILES)); run(200);                       // Circle: up to the tab, and back into the editor
-    CHECK(S->page == PG_EDIT && g_ed.open && !g_ed.color, "Circle on the wheel: page %d, editor %d", S->page, g_ed.open);
+    CHECK(S->page == PG_EDIT && g_ed.open && !g_ed.color, "Circle on the palette: page %d, editor %d", S->page, g_ed.open);
+    // straight down past the palette: the colour there was, turned by hand; coming from a colour picked with Left / Right: that one
+    press(EV_PUFFCO_ECOLOR); run(100); desktop_event(EV_PUFFCO_PF1); desktop_event(EV_PUFFCO_PF5); run(100);
+    CHECK(!strcmp(S->texts[0], "Faint Orange"), "over the last row: \"%s\"", S->texts[0]);
+    desktop_event(EV_PUFFCO_PFOFF); run(100); CHECK(!strcmp(S->texts[0], "Orange") && !g_col.on, "past the palette: \"%s\"", S->texts[0]);
+    press(EV_PUFFCO_HUE); run(100); CHECK(S->texts[0][0] == '#' && !strcmp(S->texts[6], "25°"), "hue: \"%s\" \"%s\"", S->texts[0], S->texts[6]);
+    press(EV_PUFFCO_SAT | PHONE_EV_LEFT); run(100); CHECK(!strcmp(S->texts[7], "95%"), "saturation: \"%s\"", S->texts[7]);
+    desktop_event(EV_PUFFCO_PF5); run(100); desktop_event(EV_PUFFCO_PFOFF); run(100);
+    CHECK(!strcmp(S->texts[7], "95%") && !strcmp(S->texts[6], "25°"), "a look at the palette kept it: \"%s\" \"%s\"", S->texts[6], S->texts[7]);
+    desktop_event(EV_PUFFCO_PF5); press(EV_PUFFCO_PP5); desktop_event(EV_PUFFCO_PFOFF); run(100);
+    CHECK(!strcmp(S->texts[0], "Faint Yellow"), "a colour brought along: \"%s\"", S->texts[0]);
+    press(EV_PUFFCO_VAL); press(EV_PUFFCO_CSAVE); run(200);
+    CHECK(S->page == PG_EDIT && g_ed.color && !strcmp(S->texts[6], "#403200"), "turned by hand and saved: \"%s\"", S->texts[6]);
+    // the Cross that opened the page, once more in the same moment, picks nothing
+    press(EV_PUFFCO_ECOLOR); desktop_event(EV_PUFFCO_PC0); run(100); CHECK(S->page == PG_COLOR && g_col.open, "a double press picked a colour");
+    CHECK(S->page == PG_COLOR && !strcmp(S->texts[0], "Yellow"), "the nearest column: \"%s\"", S->texts[0]);
+    press(EV_PUFFCO_PC2); run(200);
+    CHECK(S->page == PG_EDIT && !strcmp(S->texts[6], "Soft Yellow"), "Cross takes it, in the row that has it: page %d \"%s\"", S->page, S->texts[6]);
+    CHECK(cmd() == PEAK_CMD_NONE, "a colour for a profile was sent before Save");
     CHECK(!strcmp(S->texts[1], "475°F"), "the editor lost its changes: \"%s\"", S->texts[1]);
-    press(EV_PUFFCO_ECOLOR); run(300); press(EV_PUFFCO_PRESET); press(EV_PUFFCO_CSAVE); run(200);
+    press(EV_PUFFCO_ECOLOR); run(300); press(EV_PUFFCO_PC0); run(200);
     CHECK(S->page == PG_EDIT && g_ed.color && !strcmp(S->texts[6], "Yellow"), "colour chosen: page %d \"%s\"", S->page, S->texts[6]);
     CHECK(has(S->texts[5], "Not Saved Yet"), "editor head: \"%s\"", S->texts[5]);
     press(EV_PUFFCO_EMOOD); press(EV_PUFFCO_EMOOD); run(100);
@@ -326,11 +431,11 @@ int main(void) {
     CHECK(!strcmp(S->texts[7], "Shift") && !strcmp(S->texts[6], "Yellow") && g_ed.mood < 0 && !g_ed.color, "the light read back: \"%s\" \"%s\"", S->texts[7], S->texts[6]);
     CHECK(moves(PIC_DOT0 + 1, 600), "the saved mood's dot stands still");
     // a colour chosen: a mood made from the colour keeps going in the new one, a mood with colours of its own gives way
-    press(EV_PUFFCO_ECOLOR); run(300); press(EV_PUFFCO_PRESET); press(EV_PUFFCO_CSAVE); run(200);
+    press(EV_PUFFCO_ECOLOR); run(300); press(EV_PUFFCO_PP0); press(EV_PUFFCO_PP0); press(EV_PUFFCO_PC0); run(200);
     CHECK(!strcmp(S->texts[7], "Shift") && !strcmp(S->texts[6], "Green") && has(S->texts[5], "Not Saved Yet"), "Shift in another colour: \"%s\" \"%s\"", S->texts[7], S->texts[6]);
     press(EV_PUFFCO_EMOOD); press(EV_PUFFCO_EMOOD); run(100);
     CHECK(!strcmp(S->texts[7], "Rainbow") && !strcmp(S->texts[6], "Mood Light"), "Rainbow: \"%s\" \"%s\"", S->texts[7], S->texts[6]);
-    press(EV_PUFFCO_ECOLOR); run(300); press(EV_PUFFCO_PRESET); press(EV_PUFFCO_CSAVE); run(200);
+    press(EV_PUFFCO_ECOLOR); run(300); press(EV_PUFFCO_PP0); press(EV_PUFFCO_PC0); run(200);
     CHECK(!strcmp(S->texts[7], "Off") && !strcmp(S->texts[6], "Teal"), "a colour over Rainbow: \"%s\" \"%s\"", S->texts[7], S->texts[6]);
     press(EV_PUFFCO_ESAVE);
     CHECK(cmd() == PEAK_CMD_SAVE && C.parts == PEAK_SAVE_LIGHT && C.mood == PEAK_MOOD_OFF && C.colour.g == 255 && C.colour.b == 140, "save the colour: parts %u, mood %d", C.parts, C.mood);
@@ -369,16 +474,185 @@ int main(void) {
     CHECK(!strcmp(S->texts[0], "2: Terp s"), "renamed: \"%s\"", S->texts[0]);
     page(PG_PROFILES); CHECK(!g_ed.open, "the editor stayed open");
 
+    // ---- the PS5's four: empty at first, a copy of the profile in use fills one, and from then on Cross swaps
+    remove("profiles.txt"); more_load();
+    page(PG_LIGHTS); page(PG_PROFILES); run(400);
+    CHECK(!strcmp(S->rows[4].title, "Empty") && has(S->rows[4].subtitle, "Keep a Copy") && S->rows[4].value == 0 && S->rows[7].title[0], "empty: \"%s\" \"%s\"", S->rows[4].title, S->rows[4].subtitle);
+    peak_profile was1 = W.profiles[1]; peak_light wasl = W.lights[1];
+    press(EV_PUFFCO_PROF4); run(300);
+    CHECK(cmd() == PEAK_CMD_NONE && g_more[0].used && !strcmp(g_more[0].p.name, was1.name) && S->rows[4].value == 1 && has(S->rows[4].subtitle, "Copied"), "a copy: \"%s\"", S->rows[4].subtitle);
+    CHECK(!strcmp(S->rows[4].title, S->rows[1].title) && S->pictures[PIC_ART0].size == TILE_BC7, "its row: \"%s\"", S->rows[4].title);
+    // the editor goes on to them, and saves them here
+    press(EV_PUFFCO_EDIT); run(300); for (int i = 0; i < 4; i++) press(EV_PUFFCO_EPROF);
+    run(100);
+    CHECK(g_ed.i == 5 && !strcmp(S->texts[0], "6: Profile 6") && has(S->texts[5], "Profile 6 of 8, on the PS5~n~Empty") && !strcmp(S->texts[1], "500°F") && S->ints[5] == 6, "an empty one: \"%s\" \"%s\"", S->texts[0], S->texts[5]);
+    ED(W.link = PEAK_LINK_IDLE); run(100);                        // (no Puffco needed for it)
+    press(EV_PUFFCO_ETEMP); press(EV_PUFFCO_EMOOD); press(EV_PUFFCO_EMOOD | PHONE_EV_LEFT); press(EV_PUFFCO_EMOOD | PHONE_EV_LEFT); press(EV_PUFFCO_ETEMPO); run(100);
+    CHECK(!strcmp(S->texts[1], "505°F") && !strcmp(S->texts[7], "Candy") && !strcmp(S->texts[8], "44") && has(S->texts[5], "Not Saved Yet"), "changed: \"%s\" \"%s\" \"%s\"", S->texts[1], S->texts[7], S->texts[8]);
+    press(EV_PUFFCO_ESAVE); run(100);
+    CHECK(cmd() == PEAK_CMD_NONE && has(S->texts[5], "Saved on the PS5") && g_more[1].used && peak_light_mood(&g_more[1].l) == PEAK_MOOD_CANDY && g_more[1].l.tempo == 44, "kept: \"%s\"", S->texts[5]);
+    CHECK(moves(PIC_ART0 + 1, 600), "its dot stands still");
+    press(EV_PUFFCO_ECOLOR); run(300); CHECK(S->page == PG_COLOR && !strcmp(S->texts[1], "Profile 6's Light"), "its palette: \"%s\"", S->texts[1]);
+    press(EV_PUFFCO_PP0); press(EV_PUFFCO_PC0); run(100); CHECK(S->ints[5] == 0, "its dot shows the palette");
+    run(400); CHECK(S->page == PG_EDIT && S->ints[5] == 6 && !strcmp(S->texts[7], "Off") && S->row_focus == BACK_ECOLOR, "back from it: %d, focus %d", S->ints[5], S->row_focus);
+    press(EV_PUFFCO_ESAVE); run(100); CHECK(g_more[1].l.steady && has(S->texts[5], "Saved on the PS5"), "one color: \"%s\"", S->texts[5]);
+    press(EV_PUFFCO_EMOOD); press(EV_PUFFCO_ESAVE); run(100); CHECK(peak_light_mood(&g_more[1].l) == PEAK_MOOD_BREATHE, "a mood again");
+    ED(W.link = PEAK_LINK_ONLINE);
+    page(PG_PROFILES); run(400); CHECK(S->row_focus == BACK_EDIT, "back from the editor: focus %d", S->row_focus);
+    // a swap: both are in the file before anything is sent
+    #define FILE_SWAPS() ({ char t_[2000] = ""; FILE *f_ = fopen("profiles.txt", "r"); if (f_) { size_t n_ = fread(t_, 1, sizeof t_ - 1, f_); t_[n_] = 0; fclose(f_); } strstr(t_, "swap 1 1 112233445566") != NULL; })
+    #define TAKES() ED(peak_profile *p = &W.profiles[C.profile]; peak_light *l = &W.lights[C.profile]; snprintf(p->name, sizeof p->name, "%s", C.name); p->temp = C.temp; p->time = C.time; \
+        if (C.parts & PEAK_SAVE_BOOST) { p->boost_temp = C.boost_temp; p->boost_time = C.boost_time; } if (C.parts & PEAK_SAVE_TEMPO) l->tempo = C.tempo; \
+        if (C.parts & PEAK_SAVE_LIGHT) peak_mood_make(C.mood, C.colour, l->run, l->played); if (C.parts & PEAK_SAVE_RUN) memcpy(l->run, C.run, sizeof l->run); run_done(l))
+    #define ANSWER(ok_) do { ED(W.save_ok = ok_; W.save++); run(300); } while (0)
+    peak_profile kept = g_more[1].p; peak_light keptl = g_more[1].l;
+    ED(W.state = PEAK_STATE_PREHEAT); press(EV_PUFFCO_PROF5); run(100); CHECK(cmd() == PEAK_CMD_NONE && has(S->rows[5].subtitle, "Heat Cycle") && !g_swap.on, "while heating: \"%s\"", S->rows[5].subtitle);
+    ED(W.state = PEAK_STATE_IDLE); run(200); cmd();
+    press(EV_PUFFCO_PROF5); run(100);
+    CHECK(cmd() == PEAK_CMD_SAVE && C.profile == 1 && !strcmp(C.name, "Profile 6") && C.mood == PEAK_MOOD_BREATHE && C.tempo == 44 && C.boost_time == 15
+          && C.parts == (PEAK_SAVE_NAME | PEAK_SAVE_TEMP | PEAK_SAVE_TIME | PEAK_SAVE_LIGHT | PEAK_SAVE_TEMPO | PEAK_SAVE_BOOST), "swap: \"%s\", parts %u, mood %d", C.name, C.parts, C.mood);
+    CHECK(FILE_SWAPS() && has(S->rows[5].subtitle, "Swapping") && has(S->rows[1].subtitle, "Swapping"), "both are kept: \"%s\"", S->rows[5].subtitle);
+    peak_command sent = C;
+    press(EV_PUFFCO_PROF5); press(EV_PUFFCO_PROF4); run(100); CHECK(cmd() == PEAK_CMD_NONE && has(S->rows[4].subtitle, "Still Swapping"), "one at a time: \"%s\"", S->rows[4].subtitle);
+    C = sent; TAKES(); ANSWER(true);
+    CHECK(!g_swap.on && !FILE_SWAPS() && same_profile(&g_more[1].p, &g_more[1].l, &was1, &wasl) && has(S->rows[5].subtitle, "Swapped"), "swapped: \"%s\" \"%s\"", g_more[1].p.name, S->rows[5].subtitle);
+    CHECK(!strcmp(S->rows[1].title, "Profile 6") && same_profile(&W.profiles[1], &W.lights[1], &kept, &keptl), "on the Puffco: \"%s\"", S->rows[1].title);
+    // and back, stopped in the middle: the Puffco has a part of it. Nothing is lost, also not when the app starts again
+    press(EV_PUFFCO_PROF5); run(100); CHECK(cmd() == PEAK_CMD_SAVE && !strcmp(C.name, was1.name), "swap back: \"%s\"", C.name);
+    ED(snprintf(W.profiles[1].name, sizeof W.profiles[1].name, "%s", C.name)); ANSWER(false);
+    CHECK(g_swap.on && !g_swap.asked && FILE_SWAPS() && has(S->rows[5].subtitle, "Not Finished") && cmd() == PEAK_CMD_NONE, "stopped: \"%s\"", S->rows[5].subtitle);
+    peak_profile a0 = g_swap.p, b0 = g_more[1].p; peak_light a0l = g_swap.l, b0l = g_more[1].l;
+    more_load(); run(300);
+    CHECK(g_swap.on && g_swap.k == 1 && g_swap.to == 1 && same_profile(&g_swap.p, &g_swap.l, &a0, &a0l) && same_profile(&g_more[1].p, &g_more[1].l, &b0, &b0l) && cmd() == PEAK_CMD_NONE, "read back: \"%s\" \"%s\"", g_swap.p.name, g_more[1].p.name);
+    CHECK(same_profile(&g_swap.p, &g_swap.l, &kept, &keptl) && same_profile(&g_more[1].p, &g_more[1].l, &was1, &wasl), "not the two there were");
+    press(EV_PUFFCO_PROF4); run(100); CHECK(cmd() == PEAK_CMD_NONE && has(S->rows[4].subtitle, "Finish the Swap on Profile 6"), "another one waits: \"%s\"", S->rows[4].subtitle);
+    press(EV_PUFFCO_EDIT); run(100); press(EV_PUFFCO_ETEMP); press(EV_PUFFCO_ESAVE); run(100);
+    CHECK(cmd() == PEAK_CMD_NONE && has(S->texts[5], "Finish Its Swap"), "the editor in the middle of it: \"%s\"", S->texts[5]);
+    page(PG_PROFILES); press(EV_PUFFCO_PROF5); run(100); CHECK(cmd() == PEAK_CMD_SAVE && C.profile == 1 && !strcmp(C.name, was1.name), "again: \"%s\"", C.name);
+    TAKES(); ANSWER(true); CHECK(!g_swap.on && same_profile(&g_more[1].p, &g_more[1].l, &kept, &keptl) && same_profile(&W.profiles[1], &W.lights[1], &was1, &wasl), "finished: \"%s\"", g_more[1].p.name);
+    // refused whole: as it was
+    press(EV_PUFFCO_PROF5); run(100); cmd(); ANSWER(false);
+    CHECK(!g_swap.on && has(S->rows[5].subtitle, "Didn't Swap") && same_profile(&g_more[1].p, &g_more[1].l, &kept, &keptl) && !FILE_SWAPS(), "refused: \"%s\"", S->rows[5].subtitle);
+    // it got there, but the answer did not: seen at the next look, with no press
+    press(EV_PUFFCO_PROF5); run(100); cmd(); ANSWER(false); press(EV_PUFFCO_PROF5); run(100); cmd(); TAKES(); more_load(); g_sv.who = 0; run(300);
+    CHECK(!g_swap.on && same_profile(&g_more[1].p, &g_more[1].l, &was1, &wasl) && cmd() == PEAK_CMD_NONE, "seen to be done: \"%s\"", g_more[1].p.name);
+    press(EV_PUFFCO_PROF5); run(100); CHECK(cmd() == PEAK_CMD_SAVE, "and back"); TAKES(); ANSWER(true);
+    // a mood of the Puffco app's keeps its colours; a light of one colour takes one
+    ED(W.profile = 3); press(EV_PUFFCO_PROF6); run(100); CHECK(g_more[2].used && !memcmp(g_more[2].l.run, W.lights[3].run, 96), "a custom light copied");
+    ED(W.profile = 0); press(EV_PUFFCO_PROF6); run(100);
+    CHECK(cmd() == PEAK_CMD_SAVE && C.profile == 0 && (C.parts & PEAK_SAVE_RUN) && !(C.parts & PEAK_SAVE_LIGHT) && C.run_count == 32 && !memcmp(C.run, W.lights[3].run, 96), "sent as it is: parts %u", C.parts);
+    ANSWER(false); ED(W.lights[0].played = 0); press(EV_PUFFCO_PROF6); run(100);
+    CHECK(cmd() == PEAK_CMD_SAVE && (C.parts & PEAK_SAVE_LIGHT) && !(C.parts & PEAK_SAVE_RUN) && C.mood == PEAK_MOOD_OFF, "to a light of one color: parts %u", C.parts);
+    ANSWER(false); ED(W.lights[0].played = 32; W.profile = 1); run(200);
+    // another Puffco comes with a swap still open: its profile gets a place of its own
+    g_swap.on = true; g_swap.k = 2; g_swap.to = 0; memset(g_swap.addr, 9, 6); g_swap.p = was1; g_swap.l = wasl; snprintf(g_swap.p.name, sizeof g_swap.p.name, "Theirs"); g_pm.until = 0; run(300);
+    CHECK(g_swap.on && cmd() == PEAK_CMD_NONE, "it waits"); press(EV_PUFFCO_PROF7); run(100);
+    CHECK(!g_swap.on && g_more[3].used && !strcmp(g_more[3].p.name, "Theirs") && cmd() == PEAK_CMD_NONE, "moved: \"%s\"", S->rows[7].title);
+    {   // a file that was cut off or written over: what makes sense is kept
+        FILE *f = fopen("profiles.txt", "w"); fprintf(f, "FruitDabs profiles 1\nslot 0 nan 45 5 15 40 1 ffffff- A\nslot 1 250 45 5 15 40 2 ffffff- B\nslot 7 250 45 5 15 40 1 ffffff- C\nslot 2 250 45 -1 0 -1 -1 - No Light\nslot 3 250 45 5"); fclose(f);
+        more_load(); CHECK(!g_more[0].used && !g_more[1].used && g_more[2].used && !g_more[3].used && !g_more[2].l.readable && !g_more[2].p.has_boost, "a bad file");
+        remove("profiles.txt"); more_load();
+    }
+
+    // ---- the boost settings
+    press(EV_PUFFCO_PROF4); run(100); CHECK(g_more[0].used, "a copy for the boost page");
+    press(EV_PUFFCO_BOPEN); run(100);
+    CHECK(S->page == PG_BOOST && has(S->texts[0], "2: ") && !strcmp(S->texts[1], "+10°F") && !strcmp(S->texts[4], "+0:15") && has(S->texts[5], "Profile 2 of 8, In Use~n~No Changes"), "boost: \"%s\" \"%s\" \"%s\" \"%s\"", S->texts[0], S->texts[1], S->texts[4], S->texts[5]);
+    press(EV_PUFFCO_BSAVE); CHECK(cmd() == PEAK_CMD_NONE, "nothing to save");
+    press(EV_PUFFCO_BTEMP); press(EV_PUFFCO_BTIME); press(EV_PUFFCO_BTIME); run(100);
+    CHECK(!strcmp(S->texts[1], "+12°F") && !strcmp(S->texts[4], "+0:25") && has(S->texts[5], "Not Saved Yet") && cmd() == PEAK_CMD_NONE, "changed: \"%s\" \"%s\"", S->texts[1], S->texts[4]);
+    press(EV_PUFFCO_BSAVE); run(100);
+    CHECK(cmd() == PEAK_CMD_SAVE && C.profile == 1 && C.parts == PEAK_SAVE_BOOST && near_(C.boost_temp, 12 / 1.8f, 0.01f) && C.boost_time == 25 && has(S->texts[5], "Saving"), "saved: parts %u, %.2f, %.0f", C.parts, C.boost_temp, C.boost_time);
+    ED(W.profiles[1].boost_temp = C.boost_temp; W.profiles[1].boost_time = C.boost_time); ANSWER(true); CHECK(has(S->texts[5], "Saved to the Puffco"), "\"%s\"", S->texts[5]);
+    for (int i = 0; i < 20; i++) { press(EV_PUFFCO_BTEMP); press(EV_PUFFCO_BTIME | PHONE_EV_LEFT); }
+    run(100); CHECK(!strcmp(S->texts[1], "+36°F") && !strcmp(S->texts[4], "+0:05"), "the ends: \"%s\" \"%s\"", S->texts[1], S->texts[4]);
+    for (int i = 0; i < 20; i++) { press(EV_PUFFCO_BTEMP | PHONE_EV_LEFT); press(EV_PUFFCO_BTIME); }
+    run(100); CHECK(!strcmp(S->texts[1], "+2°F") && !strcmp(S->texts[4], "+1:00"), "the other ends: \"%s\" \"%s\"", S->texts[1], S->texts[4]);
+    // for all: one after another, and the PS5's own
+    press(EV_PUFFCO_BALL); run(100);
+    for (int i = 0; i < 4; i++) {
+        CHECK(cmd() == PEAK_CMD_SAVE && C.profile == i && C.parts == PEAK_SAVE_BOOST && C.boost_time == 60 && peak_waiting(g_ps) == 0 && has(S->texts[5], "Saving"), "all, %d: profile %d", i, C.profile);
+        ED(W.profiles[i].boost_temp = C.boost_temp; W.profiles[i].boost_time = C.boost_time); ANSWER(true);
+    }
+    CHECK(cmd() == PEAK_CMD_NONE && has(S->texts[5], "Saved") && g_more[0].p.boost_time == 60, "all done: \"%s\", %.0f", S->texts[5], g_more[0].p.boost_time);
+    press(EV_PUFFCO_BPROF | PHONE_EV_LEFT); press(EV_PUFFCO_BPROF | PHONE_EV_LEFT); run(100); CHECK(g_bo.i == 4 && has(S->texts[5], "on the PS5"), "past the empty ones: %d \"%s\"", g_bo.i, S->texts[5]);
+    press(EV_PUFFCO_BTIME | PHONE_EV_LEFT); press(EV_PUFFCO_BSAVE); run(100); CHECK(cmd() == PEAK_CMD_NONE && g_more[0].p.boost_time == 55 && has(S->texts[5], "Saved on the PS5"), "on the PS5: \"%s\"", S->texts[5]);
+    press(EV_PUFFCO_BPROF); run(100); CHECK(g_bo.i == 0, "round to the first: %d", g_bo.i);
+    press(EV_PUFFCO_BTIME | PHONE_EV_LEFT); ED(W.state = PEAK_STATE_ACTIVE); press(EV_PUFFCO_BSAVE); run(100); CHECK(cmd() == PEAK_CMD_NONE && has(S->texts[5], "Heat Cycle"), "heating: \"%s\"", S->texts[5]);
+    ED(W.state = PEAK_STATE_IDLE); press(EV_PUFFCO_BSAVE); run(100); CHECK(cmd() == PEAK_CMD_SAVE, "save"); ANSWER(false); CHECK(has(S->texts[5], "Didn't Save"), "failed: \"%s\"", S->texts[5]);
+    page(PG_PROFILES); run(400); CHECK(S->row_focus == BACK_BOOST && !g_bo.open, "back from it: focus %d", S->row_focus);
+    ED(for (int i = 0; i < 4; i++) { W.profiles[i].has_boost = false; W.profiles[i].no_boost = false; }); press(EV_PUFFCO_BOPEN); run(100);
+    CHECK(has(S->texts[5], "Reading") && !strcmp(S->texts[1], "--"), "not read yet: \"%s\"", S->texts[5]);
+    ED(for (int i = 0; i < 4; i++) W.profiles[i].has_boost = true); run(200); CHECK(!strcmp(S->texts[4], "+1:00") && has(S->texts[5], "No Changes"), "read while it was open: \"%s\" \"%s\"", S->texts[4], S->texts[5]);
+    ED(for (int i = 0; i < 4; i++) { W.profiles[i].has_boost = false; W.profiles[i].no_boost = true; }); press(EV_PUFFCO_BPROF); run(100);
+    press(EV_PUFFCO_BTIME); press(EV_PUFFCO_BSAVE); run(100); CHECK(has(S->texts[5], "Has No Boost Settings") && !strcmp(S->texts[1], "--") && cmd() == PEAK_CMD_NONE, "a Puffco without: \"%s\"", S->texts[5]);
+    ED(for (int i = 0; i < 4; i++) { W.profiles[i].has_boost = true; W.profiles[i].no_boost = false; });
+
+    // ---- the cleaning reminder (Stats)
+    page(PG_STATS); npop = ntoast = 0; run(3000);
+    CHECK(g_cl.known && g_clean_every == 20, "counted from here on: base %d", g_cl.base);
+    press(EV_PUFFCO_CLEANED); run(200); CHECK(!strcmp(S->rows[ROW_CARE].title, "20 Dabs") && !strcmp(S->rows[ROW_CARE].subtitle, "20 Dabs Left"), "cleaned: \"%s\" \"%s\"", S->rows[ROW_CARE].title, S->rows[ROW_CARE].subtitle);
+    ED(W.dabs += 19); run(3000); CHECK(!strcmp(S->rows[ROW_CARE].subtitle, "1 Dab Left") && !ntoast, "one to go: \"%s\"", S->rows[ROW_CARE].subtitle);
+    ED(W.dabs += 1; W.state = PEAK_STATE_ACTIVE); run(3000); CHECK(!strcmp(S->rows[ROW_CARE].subtitle, "Due Now"), "due: \"%s\"", S->rows[ROW_CARE].subtitle);
+    for (int i = 0; i < ntoast; i++) CHECK(!has(toasts[i].text, "Clean"), "in the middle of a dab");
+    ED(W.state = PEAK_STATE_IDLE); run(6000); CHECK(ntoast && has(toasts[ntoast - 1].text, "Time to Clean Your Puffco: 20 Dabs"), "the reminder: \"%s\"", ntoast ? toasts[ntoast - 1].text : "none");
+    { int n = ntoast; ED(W.link = PEAK_LINK_IDLE); run(300); g_cl.known = false; ED(W.link = PEAK_LINK_ONLINE; W.dabs += 1); run(5000); CHECK(ntoast == n, "said twice, also by the next run: %d", ntoast - n);
+      ED(W.dabs += 19); run(3000); CHECK(ntoast == n + 1 && has(toasts[ntoast - 1].text, "40 Dabs"), "and again after as many: \"%s\"", toasts[ntoast - 1].text);
+      press(EV_PUFFCO_CEVERY | PHONE_EV_LEFT); run(3000); CHECK(!strcmp(S->rows[ROW_CARE].title, "15 Dabs") && ntoast == n + 1, "a shorter step says nothing: \"%s\"", S->rows[ROW_CARE].title);
+      for (int i = 0; i < 3; i++) press(EV_PUFFCO_CEVERY | PHONE_EV_LEFT);
+      run(100); CHECK(!strcmp(S->rows[ROW_CARE].title, "100 Dabs"), "round: \"%s\"", S->rows[ROW_CARE].title);
+      press(EV_PUFFCO_CEVERY); run(100); CHECK(!strcmp(S->rows[ROW_CARE].title, "Off") && !strcmp(S->rows[ROW_CARE].subtitle, "40 Dabs Ago"), "off: \"%s\" \"%s\"", S->rows[ROW_CARE].title, S->rows[ROW_CARE].subtitle);
+      ED(W.dabs += 200); run(3000); CHECK(ntoast == n + 1, "off, and said"); ED(W.dabs = 1246); run(100); }
+    g_clean_every = 20;
+    // ---- fully charged, once a charge
+    npop = ntoast = 0; ED(W.charge = 2; W.battery = 100); run(3000); CHECK(!ntoast, "full when it was found: \"%s\"", ntoast ? toasts[0].text : "");
+    ED(W.charge = 0; W.battery = 60); run(500); ED(W.charge = 1; W.battery = 97); run(500); ED(W.charge = 2; W.battery = 100); run(3000);
+    CHECK(ntoast == 1 && !strcmp(toasts[0].text, "Fully Charged"), "full: %d", ntoast);
+    ED(W.charge = 1; W.battery = 99); run(500); ED(W.charge = 2); run(3000); CHECK(ntoast == 1, "topped up: said again");
+    ED(W.charge = 0; W.battery = 60); run(500); ED(W.charge = 4; W.battery = 70); run(3000); CHECK(ntoast == 1, "unplugged at 70%%: said");
+    ED(W.charge = 0; W.battery = 60); run(500); ED(W.charge = 4; W.battery = 100); run(3000); CHECK(ntoast == 2, "done: not said");
+    // with a limit it stops there, and may only say it stopped
+    ED(W.have |= PEAK_HAVE_CHARGE_LIMIT; W.charge_limit = 80; W.charge = 0; W.battery = 60); run(500); ED(W.charge = 3; W.battery = 70); run(3000); CHECK(ntoast == 2, "stopped at 70%%: said");
+    ED(W.battery = 80); run(3000); CHECK(ntoast == 3 && !strcmp(toasts[2].text, "Charged to 80%"), "at its limit: %d \"%s\"", ntoast, toasts[ntoast - 1].text);
+    // the charge limit: written once it is left alone, in steps of 5, 50 at least
+    page(PG_STATS); CHECK(!strcmp(S->rows[ROW_SET].title, "80%"), "limit: \"%s\"", S->rows[ROW_SET].title);
+    press(EV_PUFFCO_CLIMIT); press(EV_PUFFCO_CLIMIT); CHECK(cmd() == PEAK_CMD_NONE && !strcmp(S->rows[ROW_SET].title, "85%"), "turned: \"%s\"", S->rows[ROW_SET].title);
+    run(1200); CHECK(!strcmp(S->rows[ROW_SET].title, "90%") && cmd() == PEAK_CMD_CHARGE_LIMIT && C.percent == 90 && peak_waiting(g_ps) == 0, "sent: %.0f", C.percent);
+    ED(W.charge_limit = 90); run(300); CHECK(!g_limit.on, "taken");
+    for (int i = 0; i < 12; i++) press(EV_PUFFCO_CLIMIT | PHONE_EV_LEFT);
+    run(100); CHECK(!strcmp(S->rows[ROW_SET].title, "50%"), "the least: \"%s\"", S->rows[ROW_SET].title); run(1200); cmd();
+    ED(W.have &= ~(unsigned)PEAK_HAVE_CHARGE_LIMIT); run(300); press(EV_PUFFCO_CLIMIT); run(1500); CHECK(!strcmp(S->rows[ROW_SET].title, "--") && cmd() == PEAK_CMD_NONE, "a Puffco without one");
+    // Ready Mode: heats by itself, so only the profile it stays on is written
+    page(PG_PROFILES); run(100); CHECK(!strcmp(S->rows[ROW_SET].subtitle, "--"), "not known"); ED(W.have |= PEAK_HAVE_READY_MODE; W.ready_mode = -1); run(200);
+    CHECK(!strcmp(S->rows[ROW_SET].subtitle, "Off"), "ready mode: \"%s\"", S->rows[ROW_SET].subtitle);
+    press(EV_PUFFCO_READY); press(EV_PUFFCO_READY); press(EV_PUFFCO_READY); CHECK(cmd() == PEAK_CMD_NONE, "written on the way");
+    run(1200); CHECK(cmd() == PEAK_CMD_READY_MODE && C.profile == 2 && peak_waiting(g_ps) == 0 && has(S->rows[ROW_SET].subtitle, "3: "), "ready: %d \"%s\"", C.profile, S->rows[ROW_SET].subtitle);
+    ED(W.ready_mode = 2); run(200); for (int i = 0; i < 3; i++) press(EV_PUFFCO_READY | PHONE_EV_LEFT); run(1500);
+    CHECK(cmd() == PEAK_CMD_READY_MODE && C.profile == PEAK_READY_OFF, "off: %d", C.profile); ED(W.ready_mode = -1); run(200);
+    press(EV_PUFFCO_READY); press(EV_PUFFCO_READY | PHONE_EV_LEFT); run(1500); CHECK(cmd() == PEAK_CMD_NONE, "there and back");
+    press(EV_PUFFCO_READY); ED(W.link = PEAK_LINK_IDLE); run(1500); ED(W.link = PEAK_LINK_ONLINE); run(1500); CHECK(cmd() == PEAK_CMD_NONE && !g_ready.on, "kept for the next connection");
+    ED(W.charge = 3; W.battery = 81; W.profile = 1); run(300);
+
     // ---- Lights
     page(PG_LIGHTS);
     CHECK(S->ints[0] == 0 && !strcmp(S->texts[6], "White") && !strcmp(S->texts[1], "80%"), "lights: %d \"%s\" \"%s\"", S->ints[0], S->texts[6], S->texts[1]);
-    press(EV_PUFFCO_LANTERN); CHECK(cmd() == PEAK_CMD_LANTERN, "lantern");
+    press(EV_PUFFCO_LTIME | PHONE_EV_LEFT); run(1500); CHECK(!strcmp(S->rows[ROW_LIVE].subtitle, "1 Hour") && cmd() == PEAK_CMD_NONE, "the timer: \"%s\"", S->rows[ROW_LIVE].subtitle);
+    press(EV_PUFFCO_LANTERN); CHECK(cmd() == PEAK_CMD_LANTERN && C.time == 3600, "lantern: %.0f s", C.time);
+    ED(W.lantern = 1; W.lantern_left = 3590; snprintf(W.status, sizeof W.status, "Lantern on.")); run(3500); CHECK(!strcmp(S->texts[5], "Lantern Turns Off in 1 Hour"), "goes out: \"%s\"", S->texts[5]);
+    press(EV_PUFFCO_LTIME | PHONE_EV_LEFT); press(EV_PUFFCO_LTIME | PHONE_EV_LEFT); run(1500); CHECK(cmd() == PEAK_CMD_LANTERN_TIME && C.time == 900 && peak_waiting(g_ps) == 0, "timer sent: %.0f s", C.time);
+    ED(W.lantern = 0; W.lantern_left = 0; snprintf(W.status, sizeof W.status, "Connected")); run(100);
+    press(EV_PUFFCO_XBRIGHT); CHECK(cmd() == PEAK_CMD_EXTRA_BRIGHT, "extra bright");
+    ED(snprintf(W.status, sizeof W.status, "Changing every light...")); press(EV_PUFFCO_XBRIGHT); CHECK(cmd() == PEAK_CMD_NONE, "a second press while it works");
+    ED(W.extra_bright = true; snprintf(W.status, sizeof W.status, "Extra Bright on.")); run(200); CHECK(S->ints[0] == 4, "its switch: %d", S->ints[0]);
+    ED(W.extra_bright = false); run(100);
     ED(W.lantern = 1; W.stealth = 1); run(200); CHECK(S->ints[0] == 3, "switches: %d", S->ints[0]);
     press(EV_PUFFCO_BRT | PHONE_EV_LEFT); CHECK(cmd() == PEAK_CMD_DIMMER, "brightness down");
     press(EV_PUFFCO_BRT); CHECK(cmd() == PEAK_CMD_BRIGHTER, "brightness up");
     press(EV_PUFFCO_LCOLOR); run(300);
-    CHECK(S->page == PG_COLOR && !strcmp(S->texts[1], "Lantern") && !strcmp(S->texts[0], "White"), "lantern wheel: page %d \"%s\" \"%s\"", S->page, S->texts[1], S->texts[0]);
-    press(EV_PUFFCO_PRESET); press(EV_PUFFCO_CSAVE); run(200);
+    CHECK(S->page == PG_COLOR && !strcmp(S->texts[1], "Lantern") && !strcmp(S->texts[0], "Red"), "lantern palette, from White: page %d \"%s\" \"%s\"", S->page, S->texts[1], S->texts[0]);
+    desktop_event(EV_PUFFCO_PFOFF); run(100); CHECK(!strcmp(S->texts[0], "White") && !strcmp(S->texts[7], "0%"), "the white it had, below: \"%s\"", S->texts[0]);
+    desktop_event(EV_PUFFCO_PF0);
+    press(EV_PUFFCO_PC0); run(200);
     CHECK(cmd() == PEAK_CMD_LANTERN_LIGHT && C.colour.r == 255 && C.colour.g == 0 && C.colour.b == 0 && C.mood == PEAK_MOOD_OFF && S->page == PG_LIGHTS,
           "lantern colour: #%02X%02X%02X, mood %d, page %d", C.colour.r, C.colour.g, C.colour.b, C.mood, S->page);
     lit(PEAK_LIGHT_LANTERN, PEAK_MOOD_OFF, 255, 0, 0); run(200);
@@ -395,11 +669,11 @@ int main(void) {
     CHECK(!strcmp(S->texts[7], "Duo"), "shown while it is written: \"%s\"", S->texts[7]);
     lit(PEAK_LIGHT_LANTERN, PEAK_MOOD_DUO, 255, 0, 0); run(200);
     CHECK(!strcmp(S->texts[7], "Duo") && !strcmp(S->texts[6], "Red") && g_lm.mood < 0, "read back: \"%s\" \"%s\"", S->texts[7], S->texts[6]);
-    press(EV_PUFFCO_LCOLOR); run(300); press(EV_PUFFCO_PRESET); press(EV_PUFFCO_CSAVE); run(200);
+    press(EV_PUFFCO_LCOLOR); run(300); press(EV_PUFFCO_PP0); press(EV_PUFFCO_PC0); run(200);
     CHECK(cmd() == PEAK_CMD_LANTERN_LIGHT && C.mood == PEAK_MOOD_DUO && C.colour.r == 255 && C.colour.g == 80, "Duo in another colour: mood %d #%02X%02X%02X", C.mood, C.colour.r, C.colour.g, C.colour.b);
     lit(PEAK_LIGHT_LANTERN, PEAK_MOOD_RAINBOW, 0, 0, 0); run(200);
     CHECK(!strcmp(S->texts[7], "Rainbow") && !strcmp(S->texts[6], "Mood Light"), "Rainbow: \"%s\" \"%s\"", S->texts[7], S->texts[6]);
-    press(EV_PUFFCO_LCOLOR); run(300); press(EV_PUFFCO_PRESET); press(EV_PUFFCO_CSAVE); run(200);
+    press(EV_PUFFCO_LCOLOR); run(300); press(EV_PUFFCO_PP0); press(EV_PUFFCO_PC0); run(200);
     CHECK(cmd() == PEAK_CMD_LANTERN_LIGHT && C.mood == PEAK_MOOD_OFF, "a colour over Rainbow: mood %d", C.mood);
     ED(W.lights[PEAK_LIGHT_LANTERN].played = 0; W.lights[PEAK_LIGHT_LANTERN].steady = true); run(9000);
     press(EV_PUFFCO_LMOOD); run(1500);
@@ -458,6 +732,29 @@ int main(void) {
     press(EV_PUFFCO_START); run(200); CHECK(g_h.mode == HERO_SEARCH && cmd() == PEAK_CMD_OFFER, "the radar while it scans: mode %d", g_h.mode);
     page(PG_HOME); CHECK(cmd() == PEAK_CMD_RESUME, "leaving the list");
 
+    // ---- another app has Bluetooth: Home's status and the list say which, and the scan goes on by itself
+    ED(snprintf(W.in_use_by, sizeof W.in_use_by, "Other App"); snprintf(W.status, sizeof W.status, "Bluetooth is in use by Other App.")); run(300);
+    CHECK(!strcmp(S->rows[ROW_STATUS].title, "Bluetooth Is in Use by Other App"), "in use, Home: \"%s\"", S->rows[ROW_STATUS].title);
+    press(EV_PUFFCO_START); run(200);
+    CHECK(cmd() == PEAK_CMD_OFFER && S->row_count == 1 && !strcmp(S->rows[0].title, "Bluetooth Is in Use") && has(S->rows[0].subtitle, "Used by Other App."),
+          "in use, the list: \"%s\" \"%s\"", S->rows[0].title, S->rows[0].subtitle);
+    ED(W.in_use_by[0] = 0; W.link = PEAK_LINK_BUSY); run(200);
+    CHECK(S->row_count == 1 && !strcmp(S->rows[0].title, "Scanning..."), "free again: \"%s\"", S->rows[0].title);
+    page(PG_HOME); CHECK(cmd() == PEAK_CMD_RESUME, "leaving the list that waited");
+    ED(snprintf(W.status, sizeof W.status, "Connected"));
+    {   // the claim itself (host_take_chip, on the worker's thread in the app)
+        char who[64] = "";
+        CHECK(host_take_chip(NULL, who, sizeof who) == 0 && chip_ours && chip_claims == 1, "claim: %d", chip_claims);
+        host_give_chip(NULL); CHECK(!chip_ours, "not released");
+        chip_errors = 1; CHECK(host_take_chip(NULL, who, sizeof who) == 0 && chip_claims == 3, "one error is tried again: %d", chip_claims);
+        chip_errors = 2; CHECK(host_take_chip(NULL, who, sizeof who) == -1, "two are an error"); host_give_chip(NULL);
+        snprintf(chip_user, sizeof chip_user, "Other App");
+        CHECK(host_take_chip(NULL, who, sizeof who) == 1 && !strcmp(who, "Other App") && chip_claims == 5, "held: \"%s\", %d claims", who, chip_claims);
+        snprintf(chip_user, sizeof chip_user, "%s", APP_NAME);
+        CHECK(host_take_chip(NULL, who, sizeof who) == 1 && !strcmp(who, "an older FruitDabs"), "held by the run before: \"%s\"", who);
+        chip_user[0] = 0;
+    }
+
     // ---- Rename This Puffco: the keyboard with its name in it, then the command; nothing when backed out of or unchanged
     ED(W.link = PEAK_LINK_ONLINE; W.state = PEAK_STATE_IDLE; snprintf(W.name, sizeof W.name, "Test Peak")); run(300);
     press(EV_PUFFCO_RENAME); CHECK(desktop_keyboard() != NULL, "the keyboard didn't open for the Puffco's name");
@@ -494,6 +791,6 @@ int main(void) {
     CHECK(cmd() == PEAK_CMD_NONE, "a command was left over");
     printf(fails ? "%d checks failed\n" : "all page tests passed\n", fails);
     peak_session_end(g_ps);
-    remove("history.txt");
+    remove("history.txt"); remove("profiles.txt");
     return fails != 0;
 }

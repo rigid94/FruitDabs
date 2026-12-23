@@ -8,7 +8,7 @@
 #include "sim_internal.h"
 #include "sim_peak.h"
 
-#define VALUES 64
+#define VALUES 80
 #define VALUE_MAX 400
 #define PATH_MAX_LEN 40
 
@@ -51,6 +51,8 @@ struct sim_peak {
     bool heating, counted;
     uint64_t started, active_until;
     uint32_t preheat;
+    float hotter; /* what was added to the cycle that runs */
+    uint64_t lantern_until;
     uint8_t rest;
 
     bool refuse_unlock, no_limits, silent;
@@ -186,8 +188,11 @@ static void refresh(sim_peak *d)
 {
     uint64_t now = d->s->now;
     float target = value_float(d, "/p/app/thc/temp");
-    float heater = ROOM_TEMP;
+    float heater = ROOM_TEMP, elapsed = 0, total = 0;
     uint8_t state = d->rest;
+
+    if (d->heating)
+        target += d->hotter;
 
     if (d->heating && now >= d->active_until + FADE_MS)
         d->heating = false;
@@ -199,12 +204,24 @@ static void refresh(sim_peak *d)
             heater = ROOM_TEMP + (target - ROOM_TEMP) * (float)(now - d->started) / (float)d->preheat;
         } else {
             state = now < d->active_until ? 8 : 9;
+            elapsed = (float)(now - ready) / 1000.0f;
+            total = (float)(d->active_until - ready) / 1000.0f;
             heater = target;
             if (!d->counted) {
                 d->counted = true;
                 put_float(d, "/p/app/odom/0/nc", value_float(d, "/p/app/odom/0/nc") + 1.0f);
             }
         }
+    }
+    if (find(d, "/p/app/stat/elap"))
+        put_float(d, "/p/app/stat/elap", elapsed);
+    if (find(d, "/p/app/stat/tott"))
+        put_float(d, "/p/app/stat/tott", total);
+    if (find(d, "/p/app/ltrn/remt"))
+        put_float(d, "/p/app/ltrn/remt", d->lantern_until > now ? (float)(d->lantern_until - now) / 1000.0f : 0.0f);
+    if (d->lantern_until && now >= d->lantern_until) {
+        d->lantern_until = 0;
+        put_byte(d, "/p/app/ltrn/cmd", 0);
     }
     if (find(d, "/p/app/stat/id"))
         put_byte(d, "/p/app/stat/id", state);
@@ -220,6 +237,7 @@ static void begin_cycle(sim_peak *d)
 {
     d->heating = true;
     d->counted = false;
+    d->hotter = 0;
     d->started = d->s->now;
     d->active_until = d->started + d->preheat +
                       (uint64_t)(1000.0f * value_float(d, "/p/app/thc/time"));
@@ -227,9 +245,9 @@ static void begin_cycle(sim_peak *d)
 
 static void select_profile(sim_peak *d, int n)
 {
-    static const char *const part[] = {"name", "temp", "time", "colr"};
+    static const char *const part[] = {"name", "temp", "time", "colr", "btmp", "btim"};
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         char from[PATH_MAX_LEN], to[PATH_MAX_LEN];
         struct value *v;
 
@@ -313,6 +331,21 @@ static uint8_t written(sim_peak *d, struct value *v)
         return mode_command(d, v->data[0]);
     if (strcmp(v->path, "/p/app/hcs") == 0)
         select_profile(d, v->data[0]);
+    if (strcmp(v->path, "/p/app/tmpo") == 0 || strcmp(v->path, "/p/app/timo") == 0) {
+        float more = bytes_float(v->data);
+
+        refresh(d);
+        if (!d->heating)
+            return ST_VALUE;
+        if (v->path[8] == 'm')
+            d->hotter += more;
+        else
+            d->active_until += (uint64_t)(1000.0f * more);
+    }
+    if (strcmp(v->path, "/p/app/ltrn/cmd") == 0)
+        d->lantern_until = v->data[0] ? d->s->now + 1800000 : 0;
+    if (strcmp(v->path, "/p/app/ltrn/time") == 0 && d->lantern_until)
+        d->lantern_until = d->s->now + (uint64_t)(1000.0f * bytes_float(v->data));
     return 0;
 }
 
@@ -335,7 +368,9 @@ static bool acceptable(const char *path, const uint8_t *data, size_t n)
         return n == 1 && data[0] <= 3;
     if (strcmp(path, "/u/app/ui/stlm") == 0 || strcmp(path, "/p/app/ltrn/cmd") == 0)
         return n == 1 && data[0] <= 1;
-    if (strcmp(path, "/u/app/ui/lbrt") == 0 || ends_with(path, "/temp") || ends_with(path, "/time"))
+    if (strcmp(path, "/u/app/ui/lbrt") == 0 || ends_with(path, "/temp") || ends_with(path, "/time") ||
+        ends_with(path, "/btmp") || ends_with(path, "/btim") || ends_with(path, "/tmpo") || ends_with(path, "/timo") ||
+        strcmp(path, "/u/bat/msoc") == 0 || strcmp(path, "/u/app/rdym/hc") == 0)
         return n == 4;
     if (ends_with(path, "/name"))
         return n >= 1 && n <= 31;
@@ -833,6 +868,16 @@ static void make_values(sim_peak *d)
     put_byte(d, "/p/app/ltrn/cmd", 0);
     put(d, "/u/app/ui/lbrt", "\x99\x99\x99\x99", 4);
     put_byte(d, "/u/app/ui/stlm", 0);
+    put_float(d, "/p/app/stat/elap", 0);
+    put_float(d, "/p/app/stat/tott", 0);
+    put_float(d, "/p/app/tmpo", 0)->can = CAN_WRITE;
+    put_float(d, "/p/app/timo", 0)->can = CAN_WRITE;
+    put_float(d, "/p/app/info/drem", 17.4f);
+    put_float(d, "/p/bat/chg/etf", 2700.0f);
+    put_float(d, "/u/bat/msoc", 100.0f);
+    put_float(d, "/u/app/rdym/hc", -1.0f);
+    put_float(d, "/p/app/ltrn/time", 7200.0f);
+    put_float(d, "/p/app/ltrn/remt", 0);
     for (int i = 0; i < 4; i++) {
         snprintf(path, sizeof path, "/u/app/hc/%d/name", i);
         put(d, path, profile[i].name, strlen(profile[i].name));
@@ -840,6 +885,10 @@ static void make_values(sim_peak *d)
         put_float(d, path, profile[i].temp);
         snprintf(path, sizeof path, "/u/app/hc/%d/time", i);
         put_float(d, path, profile[i].time);
+        snprintf(path, sizeof path, "/u/app/hc/%d/btmp", i);
+        put_float(d, path, 50.0f / 9.0f); /* 10 F */
+        snprintf(path, sizeof path, "/u/app/hc/%d/btim", i);
+        put_float(d, path, 15.0f);
     }
     if (d->c.form == SIM_PEAK_TABLE)
         make_table_lights(d);

@@ -21,13 +21,37 @@ static peak_rgb to_rgb(const uint8_t c[3]) { return (peak_rgb){ c[0], c[1], c[2]
 static void from_rgb(peak_rgb c, uint8_t o[3]) { o[0] = c.r; o[1] = c.g; o[2] = c.b; }
 static void host_log(void *arg, const char *line) { (void)arg; phone_log("%s", line); }
 static double host_clock(void *arg) { (void)arg; return phone_now(); }
+// Bluetooth is one app's at a time: FruitBasket's claims say whose (phone_claim). Only the backend's worker calls these.
+#define CHIP "bluetooth"                  // (the name every app claims it by)
+static int host_take_chip(void *arg, char *who, size_t cap) {
+    (void)arg;
+    const char *h = phone_holder(CHIP);                          // asked first: phone_claim writes a log line each time
+    if (!h[0]) {
+        int r = phone_claim(CHIP);
+        if (r < 0) r = phone_claim(CHIP);                        // (let go, or only looked at, that very moment: once more)
+        if (r != 1) return r;
+        h = phone_holder(CHIP);
+    }
+    snprintf(who, cap, "%s%s", strcmp(h, APP_NAME) ? "" : "an older ", h[0] ? h : "another app");   // (an update: the run before this one)
+    return 1;
+}
+static void host_give_chip(void *arg) { (void)arg; phone_release(CHIP); }
 
-enum { PG_HOME, PG_PROFILES, PG_LIGHTS, PG_STATS, PG_CHOOSE, PG_EDIT, PG_COLOR };   // layout.py's pages
-#define ROW_STATUS 7                      // the list's row whose title is Home's status (the texts are all taken)
-#define ROW_WORD   4                      // and one whose title is the word over the hero ("Cheers!"), its value 1 while the backdrop shows + 2 while the hero does
-#define LIST_ROWS  8                      // rows kept outside the chooser: the profiles' 0..3, and ROW_STATUS
+enum { PG_HOME, PG_PROFILES, PG_LIGHTS, PG_STATS, PG_CHOOSE, PG_EDIT, PG_COLOR, PG_ABOUT, PG_BOOST };   // layout.py's pages (About is the SDK's)
+#define STORED 4                          // the profiles kept on the PS5, numbered after the Puffco's own
+#define ALL_PROFILES (PEAK_PROFILES + STORED)
+#define ROW_STATUS 9                      // the list's row whose title is Home's status (the texts are all taken)
+#define ROW_WORD   8                      // and one whose title is the word over the hero ("Cheers!"), its value 1 while the backdrop shows + 2 while the hero does
+#define ROW_CARE   10                     // Stats' cleaning reminder: how often, and how many dabs are left
+#define ROW_LIVE   11                     // Home: "+10°F", its value 1 at temperature; and Lights' lantern timer (subtitle)
+#define ROW_SET    12                     // the charge limit (Stats) and Ready Mode's profile (Profiles)
+#define ROW_MINE   13                     // the palette's row that adds a colour to My Colors, or takes it out
+#define LIST_ROWS  14                     // rows kept outside the chooser: the profiles' 0..7, and these six
+enum { BACK_EDIT = 20, BACK_BOOST, BACK_ECOLOR, BACK_LCOLOR };   // layout.py's back_group: rows the selector goes back to
+#define BACK_S     0.25                   // so long after a page came up: past the host's own move to its first row
 static int g_page;                        // the page on screen (PHONE_EV_PAGE)
 static int g_page_req = -1;               // a page this app asked for, until it comes
+static int g_back; static double g_back_at;   // the row to go back to (BACK_*) and when, 0: none
 static bool g_dirty = true;               // write the page's texts at the next tick
 static double g_off_armed, g_forget_armed;   // "press again to confirm", when it was asked
 static int g_prev_state = -1;             // the Puffco's state at the last tick, -1: not known
@@ -65,8 +89,17 @@ static void note(const char *s, double now, double secs) { snprintf(g_note, size
 enum { CH_NONE, CH_SCANNING, CH_LIST };
 static int g_ch, g_ch_n;                  // the page's state; CH_LIST: the Puffcos listed (the row after them scans again)
 static peak_found g_ch_found[PEAK_FOUND_MAX];
+static char g_ch_user[PEAK_USER_MAX + 1]; // the app the scan is waiting for, as the row says it ("": it scans)
+static void ch_scan_row(const char *user) {
+    char b[96];
+    snprintf(g_ch_user, sizeof g_ch_user, "%s", user);
+    if (user[0]) {
+        snprintf(b, sizeof b, "Used by %s. Scans when it's free", user);
+        phone_list_row(0, 0, 0, "Bluetooth Is in Use", b);
+    } else phone_list_row(0, 0, 0, "Scanning...", "Wake your Puffco so it shows up");
+}
 static void ch_scan(void) {
-    phone_list_row(0, 0, 0, "Scanning...", "Wake your Puffco so it shows up");
+    ch_scan_row("");
     phone_list_count(0, 1); phone_list_focus(0, 0);
     if (g_ch == CH_NONE) show_page(PG_CHOOSE);
     if (g_ch != CH_SCANNING) { phone_log("looking for Puffcos"); post(PEAK_CMD_OFFER); }
@@ -178,7 +211,7 @@ static void wrap_em(char *out, size_t cap, const char *src, int max, int maxl) {
 // (watching the TV, for one) it takes toasts, draws none, and plays them all afterwards: toasts_held() sees that. One of
 // each kind may wait: the host takes one toast every 2 seconds, from all apps together, and the PS5's popup one every
 // 3 seconds from this app.
-enum { A_READY, A_CHEERS, A_BATTERY, A_SHORTCUT, A_N };
+enum { A_READY, A_CHEERS, A_BATTERY, A_FULL, A_CLEAN, A_SHORTCUT, A_N };
 #define CHEERS_AFTER_S 3.2               // "Cheers!" comes this long after "Ready to Dab": past the popup's 3 seconds
 static struct { char text[64]; double until, next; bool popup; } g_alert[A_N];   // popup: it goes there, not to a toast
 static void alert_in(int k, const char *text, double now, double wait) {
@@ -269,17 +302,21 @@ static void shortcut_tick(const peak_snapshot *s, double now) {
 
 // ---- the lights' colours, for the pictures: a profile's (k 0..3) or the lantern's (PEAK_LIGHT_LANTERN)
 // (a mood light's: the first colour of its run)
-static bool light_rgb(const peak_snapshot *s, int k, uint8_t rgb[3], bool *mood) {
-    const peak_light *lt = &s->lights[k];
+static bool rgb_of(const peak_light *lt, uint8_t rgb[3], bool *mood) {
     *mood = false; memcpy(rgb, DEF_RGB, 3);
-    if (s->link != PEAK_LINK_ONLINE || !lt->readable) return false;
+    if (!lt->readable) return false;
     *mood = !lt->steady;
     if (lt->colour.r + lt->colour.g + lt->colour.b >= 24) { from_rgb(lt->colour, rgb); }   // (a light that is off: the green)
     return true;
 }
+static bool light_rgb(const peak_snapshot *s, int k, uint8_t rgb[3], bool *mood) {
+    static const peak_light none;
+    return rgb_of(s->link == PEAK_LINK_ONLINE ? &s->lights[k] : &none, rgb, mood);
+}
+static void colour_text(const uint8_t rgb[3], char *o, size_t n);
 // a light's colour in words: mood m of colour rgb. The moods with colours of their own have none to name
 static void mood_color_text(int m, const uint8_t rgb[3], char *o, size_t n) {
-    char t[PEAK_COLOUR_TEXT]; snprintf(o, n, "%s", peak_mood_uses_colour(m) ? peak_colour_text(to_rgb(rgb), t) : "Mood Light");
+    if (peak_mood_uses_colour(m)) colour_text(rgb, o, n); else snprintf(o, n, "Mood Light");
 }
 static void light_text(const peak_snapshot *s, int k, char *o, size_t n) {
     const peak_light *lt = &s->lights[k];
@@ -292,16 +329,221 @@ static int mood_step(const peak_light *lt, int m, bool left) {
     return (m + (left ? n - 1 : 1)) % n;
 }
 
-// ---- the profile editor (page PG_EDIT): a copy of one stored profile, changed with the rows there and written by
-// "Save to the Puffco". It stays as it is while the colour wheel is up for its light.
-enum { ED_NONE, ED_SAVING, ED_SAVED, ED_FAILED, ED_OFFLINE, ED_HEATING, ED_NOMOOD, ED_NOTEMPO };
-static struct { bool open; int i; peak_profile p; int state; double t0; unsigned save_seen;
+// ---- the profiles kept on the PS5: the Puffco has room for four, these are four more. Choosing one swaps it with the
+// profile in use, so nothing is lost: that one takes its place here. They are in <phone_dir()>/profiles.txt.
+// A swap in three steps, each of which can be the last one: the Puffco's profile is written to the file (it has both
+// then), the PS5's goes to the Puffco, and once the Puffco says it is saved the first takes the second's place. A swap
+// that stops in between stays in the file, both profiles with it, until it is finished (its row again) or the Puffco is
+// seen to hold one of the two. Nothing is written to the Puffco but by a press.
+static struct { bool used; peak_profile p; peak_light l; } g_more[STORED];
+static struct { bool on, asked; /* the save is on its way */ int k, to; uint8_t addr[6]; peak_profile p; peak_light l; /* the Puffco's */ } g_swap;
+static const peak_profile *prof_at(const peak_snapshot *s, int i) { return i < PEAK_PROFILES ? &s->profiles[i] : &g_more[i - PEAK_PROFILES].p; }
+static const peak_light *light_at(const peak_snapshot *s, int i) { return i < PEAK_PROFILES ? &s->lights[i] : &g_more[i - PEAK_PROFILES].l; }
+static bool there(const peak_snapshot *s, int i) { return i >= PEAK_PROFILES || s->link == PEAK_LINK_ONLINE; }   // it can be looked at now
+static bool in_swap(int i) { return g_swap.on && (i == g_swap.to || i == PEAK_PROFILES + g_swap.k); }
+static void run_done(peak_light *l) {                             // what follows from a light's run
+    l->colour = l->run[0]; l->steady = true;
+    for (int i = 1; i < l->played; i++) l->steady = l->steady && peak_rgb_same(l->run[i], l->run[0]);
+}
+static void more_empty(int k) {                                   // an empty place: what the editor starts from
+    peak_profile *p = &g_more[k].p; peak_light *l = &g_more[k].l;
+    memset(&g_more[k], 0, sizeof g_more[k]);
+    p->valid = p->has_boost = true; snprintf(p->name, sizeof p->name, "Profile %d", PEAK_PROFILES + k + 1);
+    p->temp = (500 - 32) / 1.8f; p->time = 45; p->boost_temp = 10 / 1.8f; p->boost_time = 15;
+    l->readable = l->has_tempo = true; l->tempo = 40; l->played = PEAK_RUN_MAX;
+    memset(l->run, 255, sizeof l->run); run_done(l);
+}
+static void prof_write(FILE *f, const peak_profile *p, const peak_light *l) {
+    fprintf(f, "%.3f %.2f %.3f %.2f %d %d ", p->temp, p->time, p->has_boost ? p->boost_temp : -1.f, p->boost_time, l->has_tempo ? l->tempo : -1, l->readable ? l->played : -1);
+    for (int i = 0; i < l->played && l->readable; i++) fprintf(f, "%02x%02x%02x", l->run[i].r, l->run[i].g, l->run[i].b);
+    fprintf(f, "- %s\n", p->name);                               // ("-" ends the colours, and stands for none)
+}
+static bool prof_parse(const char *t, peak_profile *p, peak_light *l) {
+    char hex[PEAK_RUN_MAX * 6 + 2]; int tempo, played, at = 0;
+    memset(p, 0, sizeof *p); memset(l, 0, sizeof *l);
+    if (sscanf(t, "%f %f %f %f %d %d %193s %n", &p->temp, &p->time, &p->boost_temp, &p->boost_time, &tempo, &played, hex, &at) < 7 || !at) return false;
+    if (!(p->temp > 100 && p->temp < 400) || !(p->time > 0 && p->time < 600) || tempo > 255 || played < -1 || played > PEAK_RUN_MAX) return false;
+    int n = played > 0 ? played : 0;
+    if (strlen(hex) != (size_t)n * 6 + 1 || hex[n * 6] != '-') return false;
+    snprintf(p->name, sizeof p->name, "%.31s", t + at); p->name[strcspn(p->name, "\r\n")] = 0;
+    if (!p->name[0]) return false;
+    p->valid = true; p->has_boost = p->boost_temp >= 0 && p->boost_temp < 100 && p->boost_time >= 0 && p->boost_time < 600; p->no_boost = !p->has_boost;
+    for (int i = 0; i < n; i++) { unsigned r, g, b; if (sscanf(hex + i * 6, "%2x%2x%2x", &r, &g, &b) != 3) return false; l->run[i] = (peak_rgb){ (uint8_t)r, (uint8_t)g, (uint8_t)b }; }
+    l->readable = n > 0; l->played = (uint8_t)n; l->has_tempo = tempo >= 0; l->tempo = l->has_tempo ? (uint8_t)tempo : 0;
+    if (n) run_done(l);
+    return true;
+}
+static void more_path(char *p, size_t n, const char *ext) { snprintf(p, n, "%s/profiles.txt%s", phone_dir(), ext); }
+static bool g_more_late;                                          // the file has yet to be written again
+static bool more_save(void) {
+    char p[256], tmp[256]; more_path(p, sizeof p, ""); more_path(tmp, sizeof tmp, ".new");
+    g_more_late = true;
+    FILE *f = fopen(tmp, "w"); if (!f) { phone_log("profiles: can't write %s", tmp); return false; }
+    fprintf(f, "FruitDabs profiles 1\n");
+    for (int k = 0; k < STORED; k++) if (g_more[k].used) { fprintf(f, "slot %d ", k); prof_write(f, &g_more[k].p, &g_more[k].l); }
+    if (g_swap.on) {
+        const uint8_t *a = g_swap.addr;
+        fprintf(f, "swap %d %d %02x%02x%02x%02x%02x%02x ", g_swap.k, g_swap.to, a[0], a[1], a[2], a[3], a[4], a[5]); prof_write(f, &g_swap.p, &g_swap.l);
+    }
+    bool ok = fflush(f) == 0 && fsync(fileno(f)) == 0; ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, p) != 0) { phone_log("profiles: not saved"); return false; }
+    g_more_late = false;
+    return true;
+}
+static void more_take(int k, const peak_profile *p, const peak_light *l);
+static void more_load(void) {
+    char p[256], line[400]; int k, to, at, n = 0; unsigned a[6];
+    for (k = 0; k < STORED; k++) more_empty(k);
+    memset(&g_swap, 0, sizeof g_swap);
+    more_path(p, sizeof p, "");
+    FILE *f = fopen(p, "r"); if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        peak_profile q; peak_light l; at = 0;
+        if (sscanf(line, "slot %d %n", &k, &at) == 1 && at && k >= 0 && k < STORED && prof_parse(line + at, &q, &l)) {
+            g_more[k].used = true; g_more[k].p = q; g_more[k].l = l; n++;
+        } else if (sscanf(line, "swap %d %d %2x%2x%2x%2x%2x%2x %n", &k, &to, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &at) == 8 && at
+                   && k >= 0 && k < STORED && to >= 0 && to < PEAK_PROFILES && prof_parse(line + at, &q, &l)) {
+            g_swap.on = true; g_swap.k = k; g_swap.to = to; g_swap.p = q; g_swap.l = l;
+            for (int i = 0; i < 6; i++) g_swap.addr[i] = (uint8_t)a[i];
+        }
+    }
+    fclose(f);
+    if (g_swap.on && !g_more[g_swap.k].used) { more_take(g_swap.k, &g_swap.p, &g_swap.l); g_swap.on = false; n++; }   // (the other half is gone: this one is kept)
+    phone_log("profiles: %d on the PS5%s", n, g_swap.on ? ", and a swap to finish" : "");
+}
+
+// ---- saves on the Puffco: one at a time, from the editor, the boost page or a swap. The backend answers each of them,
+// also one it had to drop
+enum { SV_NONE, SV_EDIT, SV_BOOST, SV_SWAP };
+static struct { int who; unsigned seen; } g_sv;
+static bool sv_post(int who, const peak_command *w, const peak_snapshot *s) {
+    if (g_sv.who || !peak_post(g_ps, w)) return false;
+    g_sv.who = who; g_sv.seen = s->save;
+    return true;
+}
+
+// a word on a profile's row for a few seconds, in place of its temperature and time
+static struct { int row; char text[64]; double until; } g_pm;
+static void row_says(int row, const char *t, double now) { g_pm.row = row; snprintf(g_pm.text, sizeof g_pm.text, "%s", t); g_pm.until = now + 4; g_dirty = true; }
+
+static bool near_(float a, float b, float d) { return fabsf(a - b) <= d; }
+static bool same_profile(const peak_profile *a, const peak_light *al, const peak_profile *b, const peak_light *bl) {
+    if (strcmp(a->name, b->name) || !near_(a->temp, b->temp, 0.3f) || !near_(a->time, b->time, 0.6f)) return false;
+    if (a->has_boost && b->has_boost && (!near_(a->boost_temp, b->boost_temp, 0.3f) || !near_(a->boost_time, b->boost_time, 0.6f))) return false;
+    if (!al->readable || !bl->readable) return true;
+    if (al->has_tempo && bl->has_tempo && al->tempo != bl->tempo) return false;
+    int m = peak_light_mood(al);
+    if (m != peak_light_mood(bl)) return false;
+    if (m == PEAK_MOOD_CUSTOM && al->played == bl->played) return !memcmp(al->run, bl->run, sizeof al->run[0] * al->played);
+    return !(peak_mood_uses_colour(m) || m == PEAK_MOOD_CUSTOM) || peak_rgb_same(al->colour, bl->colour);
+}
+// all of a profile of the Puffco's has been read (a light or a boost it can't give is waited for only so long)
+static bool read_through(const peak_snapshot *s, int i, double now) {
+    const peak_profile *p = &s->profiles[i];
+    return p->valid && ((s->lights[i].readable && (p->has_boost || p->no_boost)) || (g_on_at && now - g_on_at > 20));
+}
+static peak_command whole_save(const peak_snapshot *s, int to, const peak_profile *p, const peak_light *l) {   // all of p and l that the Puffco takes there
+    const peak_light *at = &s->lights[to];
+    peak_command w = { .kind = PEAK_CMD_SAVE, .profile = (uint8_t)to, .parts = PEAK_SAVE_NAME | PEAK_SAVE_TEMP | PEAK_SAVE_TIME, .temp = p->temp, .time = p->time };
+    snprintf(w.name, sizeof w.name, "%s", p->name);
+    if (at->readable && l->readable) {
+        int m = at->played < PEAK_MOOD_RUN_MIN ? PEAK_MOOD_OFF : peak_light_mood(l);
+        w.colour = l->colour; w.mood = (uint8_t)m; w.parts |= PEAK_SAVE_LIGHT;
+        if (m == PEAK_MOOD_CUSTOM) { w.parts ^= PEAK_SAVE_LIGHT | PEAK_SAVE_RUN; w.mood = 0; w.run_count = l->played; memcpy(w.run, l->run, sizeof w.run); }
+        if (at->has_tempo && l->has_tempo) { w.parts |= PEAK_SAVE_TEMPO; w.tempo = l->tempo; }
+    }
+    if (s->profiles[to].has_boost && p->has_boost) { w.parts |= PEAK_SAVE_BOOST; w.boost_temp = p->boost_temp; w.boost_time = p->boost_time; }
+    return w;
+}
+// the Puffco's profile p, l takes place k. What the Puffco has no such thing for stays as it is there
+static void more_take(int k, const peak_profile *p, const peak_light *l) {
+    peak_profile q = *p; peak_light m = *l; const peak_profile *oq = &g_more[k].p; const peak_light *om = &g_more[k].l;
+    if (!q.has_boost) { q.has_boost = oq->has_boost; q.no_boost = oq->no_boost; q.boost_temp = oq->boost_temp; q.boost_time = oq->boost_time; }
+    if (!m.readable) m = *om;
+    else {
+        if (!m.has_tempo && om->has_tempo) { m.has_tempo = true; m.tempo = om->tempo; }
+        if (m.played < PEAK_MOOD_RUN_MIN) { for (int i = 0; i < PEAK_RUN_MAX; i++) m.run[i] = m.colour; m.played = PEAK_RUN_MAX; run_done(&m); }   // (one colour: as a run, so a mood can go on it)
+    }
+    g_more[k].used = true; g_more[k].p = q; g_more[k].l = m;
+}
+static void swap_finish(double now) {                             // the Puffco has the PS5's: its own takes that one's place
+    int k = g_swap.k;
+    more_take(k, &g_swap.p, &g_swap.l); g_swap.on = g_swap.asked = false; more_save();
+    phone_log("swap: done, profile %d is the Puffco's old one", PEAK_PROFILES + k + 1);
+    row_says(PEAK_PROFILES + k, "Swapped", now);
+}
+static void swap_saved(bool ok, double now) {
+    g_swap.asked = false;
+    if (!g_swap.on) return;
+    if (ok) swap_finish(now); else { phone_log("swap: the Puffco did not save all of it"); g_dirty = true; }   // (swap_tick looks at what it has)
+}
+static void swap_tick(const peak_snapshot *s, double now) {
+    static double late_at;
+    if (g_more_late && now >= late_at) { late_at = now + 5; more_save(); }
+    if (!g_swap.on || g_swap.asked || s->link != PEAK_LINK_ONLINE || memcmp(s->address, g_swap.addr, 6) || !read_through(s, g_swap.to, now)) return;
+    const peak_profile *p = &s->profiles[g_swap.to]; const peak_light *l = &s->lights[g_swap.to];
+    if (same_profile(p, l, &g_swap.p, &g_swap.l)) {               // nothing got there: as it was before
+        g_swap.on = false; more_save(); phone_log("swap: nothing was changed"); row_says(PEAK_PROFILES + g_swap.k, "Didn't Swap, Try Again", now);
+    } else if (same_profile(p, l, &g_more[g_swap.k].p, &g_more[g_swap.k].l)) swap_finish(now);
+}
+static void swap_event(int k, double now) {                       // Cross on one of the PS5's rows
+    peak_snapshot s; peak_read(g_ps, &s); int row = PEAK_PROFILES + k; char b[64];
+    if (g_swap.asked) { row_says(row, "Still Swapping", now); return; }
+    if (s.link != PEAK_LINK_ONLINE) { row_says(row, "Not Connected", now); return; }
+    if (g_swap.on && memcmp(g_swap.addr, s.address, 6)) {         // one begun with another Puffco: its profile moves to an empty place
+        int e = 0; while (e < STORED && g_more[e].used) e++;
+        if (e == STORED) { row_says(row, "Another Puffco's Swap Isn't Finished", now); return; }
+        more_take(e, &g_swap.p, &g_swap.l); g_swap.on = false; more_save(); g_dirty = true;
+        phone_log("swap: the other Puffco's profile is on the PS5 as %d now", PEAK_PROFILES + e + 1);
+        if (e == k) { row_says(row, "The Other Puffco's Profile", now); return; }
+    }
+    if (g_swap.on && g_swap.k != k) { snprintf(b, sizeof b, "Finish the Swap on Profile %d First", PEAK_PROFILES + g_swap.k + 1); row_says(row, b, now); return; }
+    int to = g_swap.on ? g_swap.to : (s.have & PEAK_HAVE_PROFILE) && s.profile < PEAK_PROFILES ? s.profile : -1;
+    if (to < 0) { row_says(row, "Choose One on the Puffco First", now); return; }
+    if (!read_through(&s, to, now)) { row_says(row, "Still Reading the Puffco", now); return; }
+    if (!g_more[k].used) {                                        // an empty place: a copy, and nothing goes to the Puffco
+        more_take(k, &s.profiles[to], &s.lights[to]);
+        if (more_save()) row_says(row, "Copied Here", now); else { more_empty(k); g_more_late = false; row_says(row, "Couldn't Save on the PS5", now); }
+        phone_log("profile %d copied to %d", to + 1, row + 1);
+        return;
+    }
+    if ((s.have & PEAK_HAVE_STATE) && peak_is_heating(s.state)) { row_says(row, "A Heat Cycle Is Running", now); return; }
+    if (g_sv.who) { row_says(row, "Still Saving, Try Again", now); return; }
+    bool fresh = !g_swap.on;
+    if (fresh) {
+        g_swap.on = true; g_swap.k = k; g_swap.to = to; memcpy(g_swap.addr, s.address, 6); g_swap.p = s.profiles[to]; g_swap.l = s.lights[to];
+        if (!more_save()) { g_swap.on = g_more_late = false; row_says(row, "Couldn't Save on the PS5", now); return; }
+    }
+    peak_command w = whole_save(&s, to, &g_more[k].p, &g_more[k].l);
+    phone_log("swapping profile %d with %d", to + 1, row + 1);
+    if (sv_post(SV_SWAP, &w, &s)) { g_swap.asked = true; g_pm.until = 0; g_dirty = true; return; }
+    if (fresh) { g_swap.on = false; more_save(); }
+    row_says(row, "Didn't Swap, Try Again", now);
+}
+
+// ---- the profile editor (page PG_EDIT): a copy of one profile, the Puffco's or one of the PS5's, changed with the rows
+// there and written by "Save". It stays as it is while the palette is up for its light.
+enum { ED_NONE, ED_SAVING, ED_SAVED, ED_FAILED, ED_OFFLINE, ED_HEATING, ED_NOMOOD, ED_NOTEMPO, ED_SWAP };
+static const char *state_line(int state, int i) {                // what became of the last press, in the head of the editor and of the boost page
+    switch (state) {
+    case ED_SAVING: return "Saving...";
+    case ED_SAVED: return i < PEAK_PROFILES ? "Saved to the Puffco" : "Saved on the PS5";
+    case ED_FAILED: return "Didn't Save, Try Again";
+    case ED_OFFLINE: return "Not Connected";
+    case ED_HEATING: return "A Heat Cycle Is Running";
+    case ED_NOMOOD: return "This Light Keeps to One Color";
+    case ED_NOTEMPO: return "This Light Has No Tempo to Set";
+    case ED_SWAP: return "Finish Its Swap on Profiles First";
+    default: return "No Changes";
+    }
+}
+static struct { bool open; int i; peak_profile p; int state; double t0;
                 bool color; uint8_t rgb[3]; /* a colour chosen for its light */
                 int mood; /* a mood chosen for it, -1: none */
                 int tempo; /* a tempo chosen for it, -1: none */ } g_ed = { .mood = -1, .tempo = -1 };
-static void ed_load(const peak_snapshot *s, int i) { g_ed.i = i; g_ed.p = s->profiles[i]; g_ed.state = ED_NONE; g_ed.color = false; g_ed.mood = -1; g_ed.tempo = -1; }
+static void ed_load(const peak_snapshot *s, int i) { g_ed.i = i; g_ed.p = *prof_at(s, i); g_ed.state = ED_NONE; g_ed.color = false; g_ed.mood = -1; g_ed.tempo = -1; }
 // the light as the editor has it: what was chosen here, else what the Puffco has
-static int ed_mood(const peak_snapshot *s) { return g_ed.mood >= 0 ? g_ed.mood : peak_light_mood(&s->lights[g_ed.i]); }
+static int ed_mood(const peak_snapshot *s) { return g_ed.mood >= 0 ? g_ed.mood : peak_light_mood(light_at(s, g_ed.i)); }
 // A mood light's tempo: one byte the Puffco keeps with a light. Its own moods have 26 to 65 there; which way is
 // faster is the Puffco's to show, so the rows give the number as it is
 static int tempo_step(int t, bool left) {
@@ -311,14 +553,14 @@ static int tempo_step(int t, bool left) {
 static void tempo_text(const peak_light *lt, bool on, int chosen, char *b, size_t n) {
     if (!on || !lt->readable || !lt->has_tempo) snprintf(b, n, "--"); else snprintf(b, n, "%d", chosen >= 0 ? chosen : lt->tempo);
 }
-static int ed_tempo(const peak_snapshot *s) { return g_ed.tempo >= 0 ? g_ed.tempo : s->lights[g_ed.i].tempo; }
-static bool ed_tempo_differs(const peak_snapshot *s) { const peak_light *lt = &s->lights[g_ed.i]; return lt->readable && lt->has_tempo && g_ed.tempo >= 0 && g_ed.tempo != lt->tempo; }
+static int ed_tempo(const peak_snapshot *s) { return g_ed.tempo >= 0 ? g_ed.tempo : light_at(s, g_ed.i)->tempo; }
+static bool ed_tempo_differs(const peak_snapshot *s) { const peak_light *lt = light_at(s, g_ed.i); return lt->readable && lt->has_tempo && g_ed.tempo >= 0 && g_ed.tempo != lt->tempo; }
 static void ed_base(const peak_snapshot *s, uint8_t rgb[3]) {
-    const peak_light *lt = &s->lights[g_ed.i];
+    const peak_light *lt = light_at(s, g_ed.i);
     if (g_ed.color) memcpy(rgb, g_ed.rgb, 3); else from_rgb(lt->colour, rgb);
 }
 static bool ed_light_differs(const peak_snapshot *s) {
-    const peak_light *lt = &s->lights[g_ed.i];
+    const peak_light *lt = light_at(s, g_ed.i);
     if (!lt->readable || (!g_ed.color && g_ed.mood < 0)) return false;
     int m = ed_mood(s), dm = peak_light_mood(lt); uint8_t c[3]; ed_base(s, c);
     if (m == PEAK_MOOD_CUSTOM) return false;                             // (the run it has, left alone)
@@ -326,7 +568,7 @@ static bool ed_light_differs(const peak_snapshot *s) {
     return peak_mood_uses_colour(m) && !peak_rgb_same(lt->colour, to_rgb(c));
 }
 static unsigned ed_what(const peak_snapshot *s) {                       // the parts that differ from what the Puffco has
-    const peak_profile *o = &s->profiles[g_ed.i], *p = &g_ed.p;
+    const peak_profile *o = prof_at(s, g_ed.i), *p = &g_ed.p;
     if (!p->valid || !o->valid) return 0;
     float dt = p->temp - o->temp, ds = p->time - o->time;
     bool col = ed_light_differs(s);
@@ -337,41 +579,60 @@ static void ed_open(const peak_snapshot *s) {
     ed_load(s, s->link == PEAK_LINK_ONLINE && (s->have & PEAK_HAVE_PROFILE) && s->profile < PEAK_PROFILES ? s->profile : 0);
     g_ed.open = true; g_dirty = true;
 }
+static bool ed_new(void) { return g_ed.i >= PEAK_PROFILES && !g_more[g_ed.i - PEAK_PROFILES].used; }   // an empty place: Save fills it
+static bool dot_shows(int i);
+static void head_line(const peak_snapshot *s, int i, char *b, size_t n) {   // which profile a page is about
+    bool used = i < PEAK_PROFILES && s->link == PEAK_LINK_ONLINE && (s->have & PEAK_HAVE_PROFILE) && s->profile == i;
+    snprintf(b, n, "Profile %d of %d%s", i + 1, ALL_PROFILES, used ? ", In Use" : i >= PEAK_PROFILES ? ", on the PS5" : "");
+}
+static void step_name(int i, const peak_profile *p, bool ok, char *b, size_t n) {   // its number and name, for the stepper that goes through them
+    char cut[40], name[48] = "";
+    if (!ok || !p->valid) { snprintf(b, n, "%d", i + 1); return; }
+    name_cut(cut, sizeof cut, p->name);                          // the name: what the stepper's value leaves it (layout.py: 150 pt)
+    fit_em(name, sizeof name, cut, EM(405, T17) - text_em("2: "));
+    snprintf(b, n, "%d: %s", i + 1, name[0] ? name : "--");
+}
 static void ed_texts(const peak_snapshot *s) {                           // the editor's page (layout.py)
     const peak_profile *p = &g_ed.p;
-    bool used = s->link == PEAK_LINK_ONLINE && (s->have & PEAK_HAVE_PROFILE) && s->profile == g_ed.i;
-    char b[160], name[48], cut[40], col[16], l1[64];
-    I(5, g_ed.i + 1);
-    snprintf(l1, sizeof l1, "Profile %d of %d%s", g_ed.i + 1, PEAK_PROFILES, used ? ", In Use" : "");
+    char b[160], col[16], l1[64];
+    I(5, dot_shows(g_ed.i) ? g_ed.i + 1 : 0);
+    head_line(s, g_ed.i, l1, sizeof l1);
+    step_name(g_ed.i, p, true, b, sizeof b); T(0, b);
     if (!p->valid) {
-        snprintf(b, sizeof b, "%d", g_ed.i + 1); T(0, b); T(1, "--"); T(4, "--"); T(6, "--"); T(7, "--"); T(8, "--");
+        T(1, "--"); T(4, "--"); T(6, "--"); T(7, "--"); T(8, "--");
         lines(b, sizeof b, 2, l1, s->link == PEAK_LINK_ONLINE ? "Reading..." : "Not Connected"); T(5, b);
         return;
     }
-    name_cut(cut, sizeof cut, p->name);                          // the name: what the stepper's value leaves it (layout.py: 150 pt)
-    fit_em(name, sizeof name, cut, EM(405, T17) - text_em("2: "));
-    snprintf(b, sizeof b, "%d: %s", g_ed.i + 1, name[0] ? name : "--"); T(0, b);
     temp_text(b, sizeof b, p->temp, true); T(1, b);
     time_text(b, sizeof b, p->time); T(4, b);
-    bool lit = s->link == PEAK_LINK_ONLINE && s->lights[g_ed.i].readable;
+    const peak_light *lt = light_at(s, g_ed.i); bool lit = there(s, g_ed.i) && lt->readable;
     if (lit) { uint8_t c[3]; ed_base(s, c); mood_color_text(ed_mood(s), c, col, sizeof col); } else snprintf(col, sizeof col, "--");
     T(6, col); T(7, lit ? peak_mood_name(ed_mood(s)) : "--");
-    tempo_text(&s->lights[g_ed.i], s->link == PEAK_LINK_ONLINE, g_ed.tempo, col, sizeof col); T(8, col);
-    const char *ch = g_ed.state == ED_SAVING ? "Saving..." : g_ed.state == ED_SAVED ? "Saved to the Puffco"
-                   : g_ed.state == ED_FAILED ? "Didn't Save, Try Again" : g_ed.state == ED_OFFLINE ? "Not Connected"
-                   : g_ed.state == ED_HEATING ? "A Heat Cycle Is Running" : g_ed.state == ED_NOMOOD ? "This Light Keeps to One Color"
-                   : g_ed.state == ED_NOTEMPO ? "This Light Has No Tempo to Set"
-                   : ed_what(s) ? "Not Saved Yet" : "No Changes";
+    tempo_text(lt, there(s, g_ed.i), g_ed.tempo, col, sizeof col); T(8, col);
+    const char *ch = g_ed.state != ED_NONE ? state_line(g_ed.state, g_ed.i) : ed_what(s) ? "Not Saved Yet" : ed_new() ? "Empty: Save Puts This Here" : "No Changes";
     lines(b, sizeof b, 2, l1, ch); T(5, b);
 }
 static void col_open(int target, const uint8_t rgb[3], bool from_edit);
+static bool ed_store(const peak_snapshot *s) {                    // Save, for a profile of the PS5's
+    int k = g_ed.i - PEAK_PROFILES; peak_light l = g_more[k].l, was = l; peak_profile old = g_more[k].p; bool used = g_more[k].used;
+    if (ed_light_differs(s)) {
+        int m = ed_mood(s); uint8_t c[3]; ed_base(s, c);
+        if (!peak_mood_make(m, to_rgb(c), l.run, l.played)) return false;
+        run_done(&l);
+    }
+    if (l.has_tempo) l.tempo = (uint8_t)ed_tempo(s);
+    g_more[k].used = true; g_more[k].p = g_ed.p; g_more[k].l = l;
+    if (more_save()) { phone_log("profile %d saved on the PS5", g_ed.i + 1); return true; }
+    g_more[k].used = used; g_more[k].p = old; g_more[k].l = was; g_more_late = false;
+    return false;
+}
 // a press on one of the editor's rows. left: D-pad Left on a Left / Right row
 static void ed_event(int e, bool left) {
     peak_snapshot s; peak_read(g_ps, &s);
     if (!g_ed.open) ed_open(&s);                                 // (a press that outran the page event)
     peak_profile *p = &g_ed.p;
     g_dirty = true;
-    if (e == EV_PUFFCO_EPROF) { ed_load(&s, (g_ed.i + (left ? PEAK_PROFILES - 1 : 1)) % PEAK_PROFILES); return; }
+    if (e == EV_PUFFCO_EPROF) { ed_load(&s, (g_ed.i + (left ? ALL_PROFILES - 1 : 1)) % ALL_PROFILES); return; }
     if (!p->valid) return;
     if (g_ed.state == ED_SAVING) return;
     g_ed.state = ED_NONE;
@@ -386,19 +647,19 @@ static void ed_event(int e, bool left) {
     } else if (e == EV_PUFFCO_ETIME) {
         int t = (int)((p->time + 2.5f) / 5) * 5 + (left ? -5 : 5);
         p->time = (float)(t < 15 ? 15 : t > 120 ? 120 : t);
-    } else if (e == EV_PUFFCO_ECOLOR) {                          // the wheel, from the colour it has
+    } else if (e == EV_PUFFCO_ECOLOR) {                          // the palette, from the colour it has
         uint8_t rgb[3]; bool mood;
-        if (!s.lights[g_ed.i].readable) return;                         // (a light this app can't read: left alone)
-        if (g_ed.color) memcpy(rgb, g_ed.rgb, 3); else light_rgb(&s, g_ed.i, rgb, &mood);
+        if (!light_at(&s, g_ed.i)->readable) return;             // (a light this app can't read: left alone)
+        if (g_ed.color) memcpy(rgb, g_ed.rgb, 3); else rgb_of(light_at(&s, g_ed.i), rgb, &mood);
         col_open(g_ed.i, rgb, true);
     } else if (e == EV_PUFFCO_EMOOD) {                           // the next mood (saved with the rest)
-        const peak_light *lt = &s.lights[g_ed.i];
-        if (s.link != PEAK_LINK_ONLINE || !lt->readable) return;
+        const peak_light *lt = light_at(&s, g_ed.i);
+        if (!there(&s, g_ed.i) || !lt->readable) return;
         if (lt->played < PEAK_MOOD_RUN_MIN) { g_ed.state = ED_NOMOOD; return; }
         g_ed.mood = mood_step(lt, ed_mood(&s), left);
     } else if (e == EV_PUFFCO_ETEMPO) {                          // its tempo (saved with the rest)
-        const peak_light *lt = &s.lights[g_ed.i];
-        if (s.link != PEAK_LINK_ONLINE || !lt->readable) return;
+        const peak_light *lt = light_at(&s, g_ed.i);
+        if (!there(&s, g_ed.i) || !lt->readable) return;
         if (!lt->has_tempo) { g_ed.state = ED_NOTEMPO; return; }
         g_ed.tempo = tempo_step(ed_tempo(&s), left);
     } else if (e == EV_PUFFCO_ENAME) {
@@ -407,7 +668,9 @@ static void ed_event(int e, bool left) {
     } else if (e == EV_PUFFCO_ESAVE) {
         unsigned what = ed_what(&s);
         bool on = s.link == PEAK_LINK_ONLINE, st = on && (s.have & PEAK_HAVE_STATE);
-        if (!what) return;
+        if (!what && !ed_new()) return;
+        if (in_swap(g_ed.i)) { g_ed.state = ED_SWAP; return; }
+        if (g_ed.i >= PEAK_PROFILES) { bool ok = ed_store(&s); if (ok) ed_load(&s, g_ed.i); g_ed.state = ok ? ED_SAVED : ED_FAILED; return; }
         if (!on) { g_ed.state = ED_OFFLINE; return; }
         if (st && peak_is_heating(s.state)) { g_ed.state = ED_HEATING; return; }
         uint8_t c[3]; ed_base(&s, c);
@@ -415,7 +678,7 @@ static void ed_event(int e, bool left) {
                            .colour = to_rgb(c), .temp = p->temp, .time = p->time };
         snprintf(w.name, sizeof w.name, "%s", p->name);
         phone_log("saving profile %d (parts %u)", g_ed.i + 1, what);
-        g_ed.state = peak_post(g_ps, &w) ? ED_SAVING : ED_FAILED; g_ed.t0 = phone_now(); g_ed.save_seen = s.save;
+        g_ed.state = sv_post(SV_EDIT, &w, &s) ? ED_SAVING : ED_FAILED; g_ed.t0 = phone_now();
     }
 }
 // the text of the keyboard that just closed, trimmed and at most max bytes long; NULL: backed out of, or nothing in it
@@ -456,15 +719,110 @@ static void rename_typed(double now) {
     peak_post(g_ps, &w);
 }
 // the worker's side of the editor: a save that finished, profiles that arrived
+static void ed_saved(const peak_snapshot *s, bool ok) {
+    if (!g_ed.open || g_ed.state != ED_SAVING) return;
+    if (ok) ed_load(s, g_ed.i);
+    g_ed.state = ok ? ED_SAVED : ED_FAILED; g_dirty = true;
+}
 static void ed_tick(const peak_snapshot *s, double now) {
     if (!g_ed.open) return;
     if (g_ed.state == ED_SAVING) {
-        if (s->save != g_ed.save_seen) {
-            if (s->save_ok) { ed_load(s, g_ed.i); g_ed.state = ED_SAVED; } else g_ed.state = ED_FAILED;
-            g_dirty = true;
-        } else if (now - g_ed.t0 > 20) { g_ed.state = ED_FAILED; g_dirty = true; }   // (the link went with the command)
-    } else if (!g_ed.p.valid && s->profiles[g_ed.i].valid) { ed_load(s, g_ed.i); g_dirty = true; }
+        if (now - g_ed.t0 > 20) { g_ed.state = ED_FAILED; g_dirty = true; }   // (the link went with the command)
+    } else if (!g_ed.p.valid && prof_at(s, g_ed.i)->valid) { ed_load(s, g_ed.i); g_dirty = true; }
 }
+
+// ---- the boost settings (page PG_BOOST): what a boost adds to a profile's heat cycle, kept as the editor keeps its
+// changes. "Save to All Profiles" writes them one after another, each when the one before it is answered
+static struct { bool open, read; /* its boost is known */ int i; float temp, time; int state; } g_bo;
+static struct { unsigned left; /* a bit for each of the Puffco's still to write */ float temp, time; bool failed; } g_ball;
+static void bo_load(const peak_snapshot *s, int i) { const peak_profile *p = prof_at(s, i); g_bo.i = i; g_bo.read = p->valid && p->has_boost; g_bo.temp = p->boost_temp; g_bo.time = p->boost_time; g_bo.state = ED_NONE; }
+static void bo_open(const peak_snapshot *s) {
+    bo_load(s, s->link == PEAK_LINK_ONLINE && (s->have & PEAK_HAVE_PROFILE) && s->profile < PEAK_PROFILES ? s->profile : 0);
+    g_bo.open = true; g_dirty = true;
+}
+static bool bo_differs(const peak_profile *p, float temp, float time) { return p->valid && p->has_boost && (!near_(p->boost_temp, temp, 0.2f) || !near_(p->boost_time, time, 0.5f)); }
+static void bo_texts(const peak_snapshot *s) {
+    const peak_profile *p = prof_at(s, g_bo.i); char b[160], l1[64], t[16];
+    bool can = there(s, g_bo.i) && p->valid && p->has_boost;
+    I(5, dot_shows(g_bo.i) ? g_bo.i + 1 : 0);
+    head_line(s, g_bo.i, l1, sizeof l1);
+    step_name(g_bo.i, p, there(s, g_bo.i), b, sizeof b); T(0, b);
+    if (can) snprintf(b, sizeof b, g_celsius ? "+%.0f°C" : "+%.0f°F", g_celsius ? g_bo.temp : g_bo.temp * 1.8f); else snprintf(b, sizeof b, "--");
+    T(1, b);
+    if (can) { time_text(t, sizeof t, g_bo.time); snprintf(b, sizeof b, "+%s", t); } else snprintf(b, sizeof b, "--");
+    T(4, b);
+    const char *ch = g_bo.state != ED_NONE ? state_line(g_bo.state, g_bo.i) : !there(s, g_bo.i) ? "Not Connected" : p->no_boost ? "This Puffco Has No Boost Settings"
+                   : !can ? "Reading..." : bo_differs(p, g_bo.temp, g_bo.time) ? "Not Saved Yet" : "No Changes";
+    lines(b, sizeof b, 2, l1, ch); T(5, b);
+}
+static bool bo_post(const peak_snapshot *s, int i, float temp, float time) {
+    peak_command w = { .kind = PEAK_CMD_SAVE, .profile = (uint8_t)i, .parts = PEAK_SAVE_BOOST, .boost_temp = temp, .boost_time = time };
+    phone_log("saving the boost of profile %d: %.1f °C, %.0f s", i + 1, temp, time);
+    return sv_post(SV_BOOST, &w, s);
+}
+static void bo_done(const peak_snapshot *s, bool ok) {
+    if (!g_bo.open || g_bo.state != ED_SAVING) return;
+    if (ok) bo_load(s, g_bo.i);
+    g_bo.state = ok ? ED_SAVED : ED_FAILED; g_dirty = true;
+}
+static void bo_next(const peak_snapshot *s) {                     // the next of "all"
+    int i = 0; while (i < PEAK_PROFILES && !(g_ball.left & 1u << i)) i++;
+    if (i == PEAK_PROFILES) { bo_done(s, !g_ball.failed); return; }
+    g_ball.left &= ~(1u << i);
+    if (!bo_post(s, i, g_ball.temp, g_ball.time)) { g_ball.left = 0; bo_done(s, false); }
+}
+static void bo_saved(const peak_snapshot *s, bool ok) {
+    if (!ok) g_ball.failed = true;
+    if (s->link != PEAK_LINK_ONLINE) g_ball.left = 0;             // (the rest was meant for this connection)
+    bo_next(s);
+}
+static void bo_tick(const peak_snapshot *s) {                     // the page was open before it was read
+    const peak_profile *p = prof_at(s, g_bo.i);
+    if (g_bo.open && !g_bo.read && p->valid && p->has_boost) { bo_load(s, g_bo.i); g_dirty = true; }
+}
+static void bo_event(int e, bool left) {
+    peak_snapshot s; peak_read(g_ps, &s);
+    if (!g_bo.open) bo_open(&s);                                 // (a press that outran the page event)
+    g_dirty = true;
+    if (e == EV_PUFFCO_BPROF) {                                  // the Puffco's, and those the PS5 has
+        int i = g_bo.i;
+        do i = (i + (left ? ALL_PROFILES - 1 : 1)) % ALL_PROFILES; while (i >= PEAK_PROFILES && !g_more[i - PEAK_PROFILES].used);
+        if (g_bo.state != ED_SAVING) bo_load(&s, i);
+        return;
+    }
+    const peak_profile *p = prof_at(&s, g_bo.i);
+    if (g_bo.state == ED_SAVING || !there(&s, g_bo.i) || !p->valid || !p->has_boost) return;
+    g_bo.state = ED_NONE;
+    if (e == EV_PUFFCO_BTEMP) {                                  // in steps of the unit shown: 2 °F or 1 °C
+        if (g_celsius) { int v = (int)(g_bo.temp + 0.5f) + (left ? -1 : 1); g_bo.temp = (float)(v < 1 ? 1 : v > 20 ? 20 : v); }
+        else { int f = (int)(g_bo.temp * 1.8f + 0.5f); f = left ? (f - 1) / 2 * 2 : (f + 2) / 2 * 2; g_bo.temp = (f < 2 ? 2 : f > 36 ? 36 : f) / 1.8f; }
+        return;
+    }
+    if (e == EV_PUFFCO_BTIME) { int t = (int)(g_bo.time + 0.5f); t = left ? (t - 1) / 5 * 5 : (t + 5) / 5 * 5; g_bo.time = (float)(t < 5 ? 5 : t > 60 ? 60 : t); return; }
+    bool all = e == EV_PUFFCO_BALL, on = s.link == PEAK_LINK_ONLINE; unsigned todo = 0, mine = 0;
+    for (int i = 0; i < ALL_PROFILES; i++) {
+        if ((!all && i != g_bo.i) || (i >= PEAK_PROFILES && !g_more[i - PEAK_PROFILES].used) || !bo_differs(prof_at(&s, i), g_bo.temp, g_bo.time)) continue;
+        if (in_swap(i)) { g_bo.state = ED_SWAP; return; }
+        if (i < PEAK_PROFILES) todo |= 1u << i; else mine |= 1u << (i - PEAK_PROFILES);
+    }
+    if (all && !on) { g_bo.state = ED_OFFLINE; return; }
+    if (!todo && !mine) { if (all) g_bo.state = ED_SAVED; return; }
+    if (todo && (s.have & PEAK_HAVE_STATE) && peak_is_heating(s.state)) { g_bo.state = ED_HEATING; return; }
+    if (todo && g_sv.who) { g_bo.state = ED_FAILED; return; }
+    for (int k = 0; k < STORED; k++) if (mine & 1u << k) { g_more[k].p.boost_temp = g_bo.temp; g_more[k].p.boost_time = g_bo.time; }
+    bool ok = !mine || more_save();
+    if (!todo) { g_bo.state = ok ? ED_SAVED : ED_FAILED; return; }
+    g_ball.left = todo; g_ball.temp = g_bo.temp; g_ball.time = g_bo.time; g_ball.failed = !ok;
+    g_bo.state = ED_SAVING;
+    bo_next(&s);
+}
+// the answers to the saves (sv_post), each to the page or the swap that asked
+static void sv_tick(const peak_snapshot *s, double now) {
+    if (!g_sv.who || s->save == g_sv.seen) return;
+    int who = g_sv.who; g_sv.who = SV_NONE;
+    if (who == SV_SWAP) swap_saved(s->save_ok, now); else if (who == SV_BOOST) bo_saved(s, s->save_ok); else ed_saved(s, s->save_ok);
+}
+
 
 // ---- the moving pictures (hero.c draws them) ----
 // Home's hero, on the live page's picture. Frames go out only while Home is on screen, and none for a moment after a
@@ -559,50 +917,61 @@ static void hero_tick(const peak_snapshot *s, double now) {
 // what a profile's light looks like: its colours into `run`, how many (1: one colour, 0: not known). For the profile
 // in the editor, the light chosen there while it is not saved yet
 static int look_run(const peak_snapshot *s, int i, peak_rgb run[PEAK_RUN_MAX]) {
-    const peak_light *lt = &s->lights[i]; bool mood;
-    if (s->link != PEAK_LINK_ONLINE || !lt->readable) return 0;
+    const peak_light *lt = light_at(s, i); bool mood;
+    if (!there(s, i) || !lt->readable) return 0;
     if (g_ed.open && g_ed.i == i && (g_ed.color || g_ed.mood >= 0) && ed_mood(s) != PEAK_MOOD_CUSTOM) {
         int m = ed_mood(s); uint8_t c[3]; ed_base(s, c);
         if (m == PEAK_MOOD_OFF || lt->played < PEAK_MOOD_RUN_MIN) { run[0] = to_rgb(c); return 1; }
         peak_mood_make(m, to_rgb(c), run, lt->played);
         return lt->played;
     }
-    if (lt->steady) { uint8_t c[3]; light_rgb(s, i, c, &mood); run[0] = to_rgb(c); return 1; }
+    if (lt->steady) { uint8_t c[3]; rgb_of(lt, c, &mood); run[0] = to_rgb(c); return 1; }
     if (lt->played < 2) { run[0] = (peak_rgb){ 255, 255, 255 }; return 1; }     // (a mood light whose colours this can't show: white)
     memcpy(run, lt->run, sizeof *run * lt->played);
     return lt->played;
 }
 // the profiles' dots: each in its light's colour, a ring round the one in use. A mood light's dot plays its colours
-// while Profiles or the editor is on screen (5 frames a second), and shows the first of them elsewhere
+// while Profiles, the editor or the boost page is on screen (5 frames a second), and shows the first of them elsewhere.
+// The dots of the PS5's four are on the art pictures, which the other pages paint: only those three pages have them, and
+// they stay hidden (the values of the list's rows 4..7) until they have been painted again
 static bool g_dots_stale;                                         // the chooser put its rows' emoji on the dots' pictures
+#define MORE_S 0.15                                               // from their painting until they show
+static double g_more_at; static bool g_more_shown;                // when they were painted, 0: not yet; they show
+static bool dots_page(int n) { return n == PG_PROFILES || n == PG_EDIT || n == PG_BOOST; }
+static bool dot_shows(int i) { return i < PEAK_PROFILES || g_more_shown; }
+static void more_values(void) { for (int k = 0; k < STORED; k++) phone_list_value(0, PEAK_PROFILES + k, g_more_shown && g_more[k].used ? 1 : 0); }
+static void more_hide(void) { g_more_at = 0; g_more_shown = false; more_values(); }
+static int dot_picture(int i) { return i < PEAK_PROFILES ? PIC_DOT0 + i : PIC_ART0 + i - PEAK_PROFILES; }
 static void dots_tick(const peak_snapshot *s, double now) {
-    static struct { uint8_t rgb[3]; bool ring, set; } was[PEAK_PROFILES];
+    static struct { uint8_t rgb[3]; bool ring, set; } was[ALL_PROFILES];
     if (g_page == PG_CHOOSE) return;                              // (they are the chooser's while it is up)
     if (g_dots_stale) { memset(was, 0, sizeof was); g_dots_stale = false; }
-    static uint8_t bc7[PEAK_PROFILES][TILE_BC7]; static peak_rgb run[PEAK_RUN_MAX];
+    static uint8_t bc7[ALL_PROFILES][TILE_BC7]; static peak_rgb run[PEAK_RUN_MAX];
     static double frame_at;
-    bool on = s->link == PEAK_LINK_ONLINE, live = (g_page == PG_PROFILES || g_page == PG_EDIT) && phone_shown() == 1, due = now >= frame_at;
-    uint32_t frames = 0;
-    for (int i = 0; i < PEAK_PROFILES; i++) {
+    bool on = s->link == PEAK_LINK_ONLINE, live = dots_page(g_page) && phone_shown() == 1, due = now >= frame_at;
+    uint32_t frames = 0; int count = dots_page(g_page) ? ALL_PROFILES : PEAK_PROFILES;
+    if (count == ALL_PROFILES && !g_more_at) { for (int i = PEAK_PROFILES; i < count; i++) was[i].set = false; g_more_at = now; }
+    if (count == ALL_PROFILES && !g_more_shown && now - g_more_at >= MORE_S) { g_more_shown = true; g_dirty = true; }
+    for (int i = 0; i < count; i++) {
         uint8_t rgb[3] = { 110, 110, 118 };
         int n = look_run(s, i, run);
         bool moving = n > 1 && live;
-        if (moving && !due) continue;
+        if (moving && !due && was[i].set) continue;
         if (n > 0) from_rgb(moving ? peak_run_colour_at(run, n, now) : run[0], rgb);
         bool ring = on && (s->have & PEAK_HAVE_PROFILE) && s->profile == i;
         if (was[i].set && !memcmp(was[i].rgb, rgb, 3) && was[i].ring == ring) continue;
         memcpy(was[i].rgb, rgb, 3); was[i].ring = ring; was[i].set = true;
         pic_dot(rgb, ring, bc7[i]);
-        if (moving) frames |= 1u << i; else phone_picture(PIC_DOT0 + i, bc7[i], TILE_BC7);
+        if (moving) frames |= 1u << i; else phone_picture(dot_picture(i), bc7[i], TILE_BC7);
     }
     if (!frames) return;
-    uint32_t mask = 0; for (int i = 0; i < PEAK_PROFILES; i++) if (frames & (1u << i)) mask |= 1u << (PIC_DOT0 + i);
+    uint32_t mask = 0; for (int i = 0; i < count; i++) if (frames & (1u << i)) mask |= 1u << dot_picture(i);
     phone_sync_frames(mask);
-    for (int i = 0; i < PEAK_PROFILES; i++) if (frames & (1u << i)) phone_frame(PIC_DOT0 + i, bc7[i], TILE_BC7);
+    for (int i = 0; i < count; i++) if (frames & (1u << i)) phone_frame(dot_picture(i), bc7[i], TILE_BC7);
     frame_at = now + 0.2;
 }
 
-// the four quarters of the art picture (the colour wheel; on Stats the chart, in the top two), shown together
+// the four quarters of the art picture (the colour palette; on Stats the chart, in the top two), shown together
 static uint8_t g_art[HERO_N * HERO_N * 4], g_art_bc7[4][TILE_BC7];
 static void art_send(int n, bool still) {
     uint32_t mask = 0;
@@ -666,37 +1035,146 @@ static void ltp_tick(const peak_snapshot *s, double now) {
     } else if (now >= g_ltp.until || lt->tempo == g_ltp.tempo) { g_ltp.tempo = -1; g_dirty = true; }
 }
 
-// ---- the colour page: a hue, a saturation and a brightness for a profile's light (target 0..3, back to the editor,
-// which keeps the colour until it saves) or the lantern's (PEAK_LIGHT_LANTERN, written when Save is pressed)
-static struct { bool open, from_edit; int target; float h, s, v, h_shown, s_shown; double frame_at; } g_col;
-static void col_rgb(uint8_t rgb[3]) { hsv_rgb(g_col.h, g_col.s, g_col.v, rgb); }
-static void col_open(int target, const uint8_t rgb[3], bool from_edit) {
-    rgb_hsv(rgb, &g_col.h, &g_col.s, &g_col.v);
+// ---- the colour page: a colour for a profile's light (from_edit; target: which one's. Back to the editor, which keeps
+// the colour until it saves) or the lantern's (written when it is chosen). While the selector is on the palette the
+// colour is the one in its frame, and Cross takes it; below, Hue, Saturation and Brightness turn it by hand, until Save.
+// Passing over the palette's rows on the way down there changes nothing: only Left / Right do.
+#define PICK_AFTER_S 0.4                  // (Cross that opened the page, pressed twice, must not pick)
+static struct { bool open, from_edit; int target; float h, s, v;
+                bool on, moved; int row, col;                       // the palette: has the selector; was used; its frame
+                float row_shown, col_shown; double frame_at, again_at, opened; uint8_t rgb_shown[3]; bool on_shown; unsigned mine_shown; } g_col;
+// My Colors: the user's own, in the row under the palette. In the settings as RRGGBB one after another, oldest first
+static struct { uint8_t c[PAL_COLS][3]; int n; } g_my;
+static void my_load(void) {
+    char t[6 * PAL_COLS + 1]; unsigned r, g, b;
+    phone_pref_text("my_colors", t, sizeof t, ""); g_my.n = 0;
+    for (const char *p = t; g_my.n < PAL_COLS && strspn(p, "0123456789ABCDEF") >= 6 && sscanf(p, "%2x%2x%2x", &r, &g, &b) == 3; p += 6) {
+        uint8_t *c = g_my.c[g_my.n++]; c[0] = (uint8_t)r; c[1] = (uint8_t)g; c[2] = (uint8_t)b;
+    }
+}
+static void my_save(void) {
+    char t[6 * PAL_COLS + 1] = "";
+    for (int i = 0; i < g_my.n; i++) snprintf(t + 6 * i, 7, "%02X%02X%02X", g_my.c[i][0], g_my.c[i][1], g_my.c[i][2]);
+    phone_pref_set_text("my_colors", t);
+}
+static int my_find(const uint8_t rgb[3]) { for (int i = 0; i < g_my.n; i++) if (!memcmp(g_my.c[i], rgb, 3)) return i; return -1; }
+static int my_add(const uint8_t rgb[3]) {                          // its place; with no room left the oldest goes
+    int i = my_find(rgb); if (i >= 0) return i;
+    if (g_my.n == PAL_COLS) { memmove(g_my.c[0], g_my.c[1], 3 * (PAL_COLS - 1)); g_my.n--; }
+    memcpy(g_my.c[g_my.n++], rgb, 3); my_save();
+    return g_my.n - 1;
+}
+static void my_remove(int i) { memmove(g_my.c[i], g_my.c[i + 1], 3 * (size_t)(g_my.n - 1 - i)); g_my.n--; my_save(); }
+
+static bool col_free(void) { return g_col.on && g_col.row == PAL_MINE && g_col.col >= g_my.n; }   // the frame is on a free place of My Colors
+static void cell_rgb(uint8_t rgb[3]) {                             // the colour in the frame; on a free place the one there is
+    if (col_free()) hsv_rgb(g_col.h, g_col.s, g_col.v, rgb);
+    else if (g_col.row == PAL_MINE) memcpy(rgb, g_my.c[g_col.col], 3);
+    else pal_rgb(g_col.row, g_col.col, rgb);
+}
+static void col_rgb(uint8_t rgb[3]) { if (g_col.on) cell_rgb(rgb); else hsv_rgb(g_col.h, g_col.s, g_col.v, rgb); }
+static void col_set(const uint8_t rgb[3]) {
+    float h; rgb_hsv(rgb, &h, &g_col.s, &g_col.v);
+    if (g_col.s > 0) g_col.h = h;                                 // (white keeps the hue there was)
     if (g_col.v < 0.1f) g_col.v = 1;
-    g_col.open = true; g_col.from_edit = from_edit; g_col.target = target;
-    g_col.h_shown = g_col.h; g_col.s_shown = 0; g_col.frame_at = 0;      // (the marker slides out from the middle)
+}
+static void col_open(int target, const uint8_t rgb[3], bool from_edit) {
+    memset(&g_col, 0, sizeof g_col);
+    col_set(rgb);
+    g_col.open = true; g_col.from_edit = from_edit; g_col.target = target; g_col.opened = phone_now();
+    // the selector comes up on the top row: the frame in the light's own column, or the one nearest in hue
+    int r, c = 0;
+    if (!pal_find(rgb, &r, &c)) {
+        float best = 1e9f;
+        for (int i = 0; i < PAL_COLS; i++) {
+            uint8_t p[3]; float h, s, v; pal_rgb(0, i, p); rgb_hsv(p, &h, &s, &v);
+            float d = fabsf(h - g_col.h); if (d > 180) d = 360 - d;
+            if (d < best) { best = d; c = i; }
+        }
+    }
+    g_col.on = true; g_col.col = c; g_col.col_shown = (float)c;
     g_dirty = true; show_page(PG_COLOR);
 }
+static void pal_leave(void) {                                      // off the palette: its colour comes along if it was used
+    if (!g_col.on) return;
+    if (g_col.moved) { uint8_t rgb[3]; cell_rgb(rgb); col_set(rgb); }
+    g_col.on = g_col.moved = false; g_dirty = true;
+}
+enum { PAL_NONE, PAL_FOCUS, PAL_MOVE, PAL_PICK };
+static int pal_event(int e, int *row) {                            // which of a row's three events e is
+#define ROWS_OF(n) { EV_PUFFCO_##n##0, EV_PUFFCO_##n##1, EV_PUFFCO_##n##2, EV_PUFFCO_##n##3, EV_PUFFCO_##n##4, EV_PUFFCO_##n##5, EV_PUFFCO_##n##6 }
+    static const uint8_t ev[3][PAL_MINE + 1] = { ROWS_OF(PF), ROWS_OF(PP), ROWS_OF(PC) };
+#undef ROWS_OF
+    for (int k = 0; k < 3; k++) for (int r = 0; r <= PAL_MINE; r++) if (ev[k][r] == e) { *row = r; return PAL_FOCUS + k; }
+    return PAL_NONE;
+}
+static void pal_focus(int row) {
+    if (row == PAL_MINE && g_col.on && g_col.row != PAL_MINE && g_col.moved) { uint8_t rgb[3]; cell_rgb(rgb); col_set(rgb); }   // (to keep it there)
+    g_col.on = true; g_col.row = row; g_dirty = true;
+}
+static void colour_text(const uint8_t rgb[3], char *o, size_t n) { // a colour's name: a preset's, the palette's, or #RRGGBB
+    int r, c; char t[PEAK_COLOUR_TEXT];
+    if (peak_colour_find(to_rgb(rgb)) < 0 && pal_find(rgb, &r, &c)) pal_name(r, c, o, n);
+    else snprintf(o, n, "%s", peak_colour_text(to_rgb(rgb), t));
+}
 static void col_texts(const peak_snapshot *s) {
-    char b[96], nm[40] = ""; uint8_t rgb[3];
-    if (g_col.target == PEAK_LIGHT_LANTERN) snprintf(b, sizeof b, "Lantern");
+    char b[96], nm[40] = ""; uint8_t rgb[3]; float h = g_col.h, sa = g_col.s, v = g_col.v;
+    if (!g_col.from_edit) snprintf(b, sizeof b, "Lantern");
     else {
-        const peak_profile *p = g_ed.open && g_ed.i == g_col.target ? &g_ed.p : &s->profiles[g_col.target];
+        const peak_profile *p = g_ed.open && g_ed.i == g_col.target ? &g_ed.p : prof_at(s, g_col.target);
         if (p->valid) { char cut[40]; name_cut(cut, sizeof cut, p->name); fit_em(nm, sizeof nm, cut, EM(760, T17) - text_em("'s light")); }
         if (nm[0]) snprintf(b, sizeof b, "%s's Light", nm); else snprintf(b, sizeof b, "Profile %d's Light", g_col.target + 1);
     }
     T(1, b);
-    snprintf(b, sizeof b, "%.0f°", g_col.h); T(6, b);
-    snprintf(b, sizeof b, "%.0f%%", g_col.s * 100); T(7, b);
-    snprintf(b, sizeof b, "%.0f%%", g_col.v * 100); T(5, b);
     col_rgb(rgb);
-    int k = peak_colour_find(to_rgb(rgb));
-    T(0, k >= 0 ? peak_colour_name(k) : "Custom");
+    if (g_col.on) rgb_hsv(rgb, &h, &sa, &v);
+    snprintf(b, sizeof b, "%.0f°", h); T(6, b);
+    snprintf(b, sizeof b, "%.0f%%", sa * 100); T(7, b);
+    snprintf(b, sizeof b, "%.0f%%", v * 100); T(5, b);
+    colour_text(rgb, nm, sizeof nm); snprintf(b, sizeof b, "%s%s", col_free() ? "Add " : "", nm); T(0, b);
+    phone_list_row(0, ROW_MINE, 0, my_find(rgb) >= 0 ? "Remove" : "Add", "");
 }
-static void col_event(int e, bool left) {
+static void col_take(void) {                                       // the colour chosen, to where it belongs
+    uint8_t rgb[3]; col_rgb(rgb);
+    char nm[32]; colour_text(rgb, nm, sizeof nm);
+    g_col.open = false;
+    // a mood made from the light's colour stays, in the new colour; one with colours of its own gives way to it
+    peak_snapshot s; peak_read(g_ps, &s);
+    if (!g_col.from_edit) {
+        int m = lm_mood(&s); if (!peak_mood_uses_colour(m)) m = PEAK_MOOD_OFF;
+        lm_send(m, rgb);
+        phone_log("lantern color: %s (mood %s)", nm, peak_mood_name(m)); show_page(PG_LIGHTS);
+    } else {
+        if (g_ed.open && g_ed.i == g_col.target) {
+            if (!peak_mood_uses_colour(ed_mood(&s))) g_ed.mood = PEAK_MOOD_OFF;
+            g_ed.color = true; memcpy(g_ed.rgb, rgb, 3); g_ed.state = ED_NONE;
+        }
+        show_page(PG_EDIT);
+    }
+}
+static void col_event(int e, bool left, double now) {
     if (!g_col.open) return;
-    int rep = phone_repeat();                                     // held: bigger steps
+    int rep = phone_repeat(), row, k = pal_event(e, &row);         // (rep: held, bigger steps)
     g_dirty = true;
+    if (k == PAL_MOVE) {
+        pal_focus(row); g_col.moved = true;
+        g_col.col = (g_col.col + (left ? PAL_COLS - 1 : 1)) % PAL_COLS;
+        return;
+    }
+    if (k == PAL_PICK) {
+        if (now - g_col.opened < PICK_AFTER_S) return;
+        pal_focus(row);
+        if (!col_free()) { col_take(); return; }
+        uint8_t rgb[3]; col_rgb(rgb);                              // a free place: the colour there is goes in, and the page stays
+        g_col.col = my_add(rgb); phone_log("my colors: %d", g_my.n);
+        return;
+    }
+    pal_leave();
+    if (e == EV_PUFFCO_CMINE) {
+        uint8_t rgb[3]; col_rgb(rgb); int i = my_find(rgb);
+        if (i >= 0) my_remove(i); else my_add(rgb);
+        phone_log("my colors: %d", g_my.n); return;
+    }
     if (e == EV_PUFFCO_HUE) {
         float d = rep >= 4 ? 15 : 5;
         g_col.h = fmodf(roundf(g_col.h / 5) * 5 + (left ? -d : d) + 360, 360);
@@ -705,51 +1183,98 @@ static void col_event(int e, bool left) {
         float v = roundf(g_col.s * 20) / 20 + (left ? -0.05f : 0.05f); g_col.s = v < 0 ? 0 : v > 1 ? 1 : v;
     } else if (e == EV_PUFFCO_VAL) {
         float v = roundf(g_col.v * 20) / 20 + (left ? -0.05f : 0.05f); g_col.v = v < 0.1f ? 0.1f : v > 1 ? 1 : v;
-    } else if (e == EV_PUFFCO_PRESET) {
-        uint8_t rgb[3]; col_rgb(rgb);
-        int k = peak_colour_find(to_rgb(rgb));
-        if (k < 0) {                                              // from a colour of its own: the preset nearest in hue
-            float best = 1e9f;
-            for (int i = 0; i < PEAK_COLOURS - 1; i++) {               // (not White)
-                uint8_t c[3]; from_rgb(peak_colour_value(i), c); float h, sa, va; rgb_hsv(c, &h, &sa, &va);
-                float d = fabsf(h - g_col.h); if (d > 180) d = 360 - d;
-                if (d < best) { best = d; k = i; }
-            }
-        } else k = (k + (left ? PEAK_COLOURS - 1 : 1)) % PEAK_COLOURS;
-        uint8_t c[3]; from_rgb(peak_colour_value(k), c);
-        float h; rgb_hsv(c, &h, &g_col.s, &g_col.v);
-        if (g_col.s >= 0.05f) g_col.h = h;                        // (White keeps the hue the marker is at)
-    } else if (e == EV_PUFFCO_CSAVE) {
-        uint8_t rgb[3]; col_rgb(rgb);
-        char nm[PEAK_COLOUR_TEXT]; peak_colour_text(to_rgb(rgb), nm);
-        g_col.open = false;
-        // a mood made from the light's colour stays, in the new colour; one with colours of its own gives way to it
-        peak_snapshot s; peak_read(g_ps, &s);
-        if (g_col.target == PEAK_LIGHT_LANTERN) {
-            int m = lm_mood(&s); if (!peak_mood_uses_colour(m)) m = PEAK_MOOD_OFF;
-            lm_send(m, rgb);
-            phone_log("lantern color: %s (mood %s)", nm, peak_mood_name(m)); show_page(PG_LIGHTS);
-        } else {
-            if (g_ed.open && g_ed.i == g_col.target) {
-                if (!peak_mood_uses_colour(ed_mood(&s))) g_ed.mood = PEAK_MOOD_OFF;
-                g_ed.color = true; memcpy(g_ed.rgb, rgb, 3); g_ed.state = ED_NONE;
-            }
-            show_page(PG_EDIT);
-        }
-    } else if (e == EV_PUFFCO_CCANCEL) {
-        g_col.open = false; show_page(g_col.from_edit ? PG_EDIT : PG_LIGHTS);
+    } else if (e == EV_PUFFCO_CSAVE) col_take();
+    else if (e == EV_PUFFCO_CCANCEL) { g_col.open = false; show_page(g_col.from_edit ? PG_EDIT : PG_LIGHTS); }
+}
+static void col_tick(double now) {                                 // the picture: while the frame glides, on a change, and now and then
+    if (g_page != PG_COLOR || !g_col.open || phone_shown() != 1 || now < g_col.frame_at) return;
+    uint8_t rgb[3]; col_rgb(rgb);
+    float dc = g_col.col - g_col.col_shown, dr = g_col.row - g_col.row_shown;
+    bool glides = dc != 0 || dr != 0;
+    unsigned mine = (unsigned)g_my.n; for (int i = 0; i < g_my.n; i++) for (int k = 0; k < 3; k++) mine = mine * 31 + g_my.c[i][k];
+    if (!glides && now < g_col.again_at && !memcmp(rgb, g_col.rgb_shown, 3) && g_col.on == g_col.on_shown && mine == g_col.mine_shown) return;
+    g_col.col_shown = fabsf(dc) < 0.06f ? (float)g_col.col : g_col.col_shown + dc * 0.55f;
+    g_col.row_shown = fabsf(dr) < 0.06f ? (float)g_col.row : g_col.row_shown + dr * 0.55f;
+    pic_palette(g_art, g_col.col_shown, g_col.row_shown, g_col.on, rgb, (const uint8_t (*)[3])g_my.c, g_my.n);
+    g_col.mine_shown = mine;
+    art_send(4, false);
+    memcpy(g_col.rgb_shown, rgb, 3); g_col.on_shown = g_col.on;
+    g_col.frame_at = now + 0.033; g_col.again_at = now + 0.7;
+}
+
+// ---- settings of the Puffco's turned with Left / Right: the charge limit (Stats), Ready Mode's profile (Profiles) and the
+// lantern's timer (Lights). Each is written a moment after the last press and shown as chosen until the Puffco has it.
+// Ready Mode heats by itself, so what is only passed on the way to another profile must not get there.
+typedef struct { bool on; int v; double at, until; } late_t;
+static late_t g_limit, g_ready;
+static double g_lantern_at;                                        // when the lantern gets its new timer, 0: it has it
+static const int LANTERN_STEPS[] = { 15, 30, 60, 120, 240 };       // minutes
+#define LANTERN_STEPS_N ((int)(sizeof LANTERN_STEPS / sizeof LANTERN_STEPS[0]))
+static int g_lantern_min;                                          // the setting
+static bool late_due(late_t *l, bool there_, int is, double now) { // true: write it now
+    if (!l->on) return false;
+    if (!there_ || (l->at ? now >= l->at && l->v == is : now >= l->until || l->v == is)) { l->on = false; g_dirty = true; return false; }
+    if (!l->at || now < l->at) return false;
+    l->at = 0; l->until = now + 8; return true;
+}
+static int limit_of(const peak_snapshot *s) { return (int)(s->charge_limit + 0.5f); }
+static bool has_(const peak_snapshot *s, unsigned bit) { return s->link == PEAK_LINK_ONLINE && (s->have & bit); }
+static void set_event(int e, bool left, double now) {
+    peak_snapshot s; peak_read(g_ps, &s);
+    if (e == EV_PUFFCO_LTIME) {
+        int i = 0; while (i < LANTERN_STEPS_N - 1 && LANTERN_STEPS[i] < g_lantern_min) i++;
+        g_lantern_min = LANTERN_STEPS[(i + (left ? LANTERN_STEPS_N - 1 : 1)) % LANTERN_STEPS_N];
+        phone_pref_set_int("lantern_min", g_lantern_min); g_lantern_at = now + 1.0; g_dirty = true;
+        return;
+    }
+    bool lim = e == EV_PUFFCO_CLIMIT; late_t *l = lim ? &g_limit : &g_ready;
+    if (!has_(&s, lim ? PEAK_HAVE_CHARGE_LIMIT : PEAK_HAVE_READY_MODE)) return;   // (its row says "--")
+    int v = l->on ? l->v : lim ? limit_of(&s) : s.ready_mode;
+    if (lim) { v = left ? (v + 4) / 5 * 5 - 5 : v / 5 * 5 + 5; v = v < PEAK_LIMIT_MIN ? PEAK_LIMIT_MIN : v > 100 ? 100 : v; }
+    else v = (v + 1 + (left ? PEAK_PROFILES : 1)) % (PEAK_PROFILES + 1) - 1;
+    l->on = true; l->v = v; l->at = now + 1.0; g_dirty = true;
+}
+static void set_tick(const peak_snapshot *s, double now) {
+    if (late_due(&g_limit, has_(s, PEAK_HAVE_CHARGE_LIMIT), limit_of(s), now)) {
+        phone_log("charge limit: %d %%", g_limit.v);
+        peak_post(g_ps, &(peak_command){ .kind = PEAK_CMD_CHARGE_LIMIT, .percent = (float)g_limit.v });
+    }
+    if (late_due(&g_ready, has_(s, PEAK_HAVE_READY_MODE), s->ready_mode, now)) {
+        phone_log("ready mode: %d", g_ready.v + 1);
+        peak_post(g_ps, &(peak_command){ .kind = PEAK_CMD_READY_MODE, .profile = g_ready.v < 0 ? PEAK_READY_OFF : (uint8_t)g_ready.v });
+    }
+    if (g_lantern_at && now >= g_lantern_at) {                     // (one that is off gets it with the switch)
+        g_lantern_at = 0;
+        if (s->link == PEAK_LINK_ONLINE && s->lantern) peak_post(g_ps, &(peak_command){ .kind = PEAK_CMD_LANTERN_TIME, .time = 60.f * (float)g_lantern_min });
     }
 }
-static void col_tick(double now) {
-    if (g_page != PG_COLOR || !g_col.open || phone_shown() != 1 || now < g_col.frame_at) return;
-    float d = g_col.h - g_col.h_shown;                            // the marker glides, the short way round
-    if (d > 180) d -= 360; else if (d < -180) d += 360;
-    g_col.h_shown = fmodf(g_col.h_shown + d * 0.35f + 360, 360);
-    g_col.s_shown += (g_col.s - g_col.s_shown) * 0.35f;
-    uint8_t rgb[3]; col_rgb(rgb);
-    pic_wheel(g_art, g_col.h_shown, g_col.s_shown, rgb, now);
-    art_send(4, false);
-    g_col.frame_at = now + 0.066;
+static void span_text(char *o, size_t n, float seconds) {          // "45 Min", "1 h 5 min"
+    int m = (int)(seconds / 60 + 0.5f); if (m < 1) m = 1;
+    if (m < 60) snprintf(o, n, "%d Min", m); else if (m % 60) snprintf(o, n, "%d h %d min", m / 60, m % 60); else snprintf(o, n, m == 60 ? "1 Hour" : "%d Hours", m / 60);
+}
+static void set_rows(const peak_snapshot *s) {
+    char lim[16] = "--", rdy[48] = "--", t[24], heat[24];
+    if (has_(s, PEAK_HAVE_CHARGE_LIMIT)) snprintf(lim, sizeof lim, "%d%%", g_limit.on ? g_limit.v : limit_of(s));
+    if (has_(s, PEAK_HAVE_READY_MODE)) {
+        int p = g_ready.on ? g_ready.v : s->ready_mode;
+        if (p < 0) snprintf(rdy, sizeof rdy, "Off"); else step_name(p, &s->profiles[p], s->profiles[p].valid, rdy, sizeof rdy);
+    }
+    phone_list_row(0, ROW_SET, 0, lim, rdy);
+    span_text(t, sizeof t, 60.f * (float)g_lantern_min); snprintf(heat, sizeof heat, "+%s", g_celsius ? "5°C" : "10°F");
+    phone_list_row(0, ROW_LIVE, 0, heat, t);
+    phone_list_value(0, ROW_LIVE, has_(s, PEAK_HAVE_STATE) && s->state == PEAK_STATE_ACTIVE);
+}
+// what is left on this charge, or how long until it is charged: the line under Home's battery
+static void battery_line(const peak_snapshot *s, unsigned ok, char *b, size_t n) {
+    char t[24]; bool limited = (ok & PEAK_HAVE_CHARGE_LIMIT) && limit_of(s) < 100;
+    snprintf(b, n, " ");
+    if (!(ok & PEAK_HAVE_BATTERY) || !(ok & PEAK_HAVE_CHARGE)) return;
+    if (s->charge <= PEAK_CHARGE_TOPPING_UP) {
+        if ((ok & PEAK_HAVE_TO_FULL) && s->to_full >= 30) { span_text(t, sizeof t, s->to_full); snprintf(b, n, "Full in %s", t); }
+        else snprintf(b, n, "Charging");
+    } else if (s->charge == PEAK_CHARGE_FULL) snprintf(b, n, limited ? "At Its Limit" : "Full");
+    else if (ok & PEAK_HAVE_DABS_LEFT) { int d = (int)(s->dabs_left + 0.5f); snprintf(b, n, d == 1 ? "%d Dab Left" : "%d Dabs Left", d); }
+    else snprintf(b, n, "On Battery");
 }
 
 // ---- dabs a day, kept in <phone_dir()>/history.txt. The Puffco only counts its dabs in all: a day's are what the
@@ -830,6 +1355,46 @@ static void hist_tick(const peak_snapshot *s) {
     g_hist.last = c; g_hist.last_day = td;
     hist_save();
 }
+// ---- the cleaning reminder: a notification every so many dabs (Stats: how many, 0 is off) counted from when "I Cleaned
+// It" was last pressed. Each Puffco has its own count, in the settings under its address
+static const int CLEAN_STEPS[] = { 0, 10, 15, 20, 25, 30, 40, 50, 75, 100 };
+#define CLEAN_STEPS_N ((int)(sizeof CLEAN_STEPS / sizeof CLEAN_STEPS[0]))
+static int g_clean_every;                 // the setting
+static struct { bool known; uint8_t addr[6]; int dabs, base /* the lifetime count when it was cleaned */, said /* reminders since */; } g_cl;
+static void clean_key(char *b, size_t n, const char *what) { const uint8_t *a = g_cl.addr; snprintf(b, n, "%s_%02x%02x%02x%02x%02x%02x", what, a[0], a[1], a[2], a[3], a[4], a[5]); }
+static void clean_set(int base, int said) {
+    char k[40]; g_cl.base = base; g_cl.said = said; g_dirty = true;
+    clean_key(k, sizeof k, "cleaned"); phone_pref_set_int(k, base); clean_key(k, sizeof k, "reminded"); phone_pref_set_int(k, said);
+}
+static void clean_tick(const peak_snapshot *s, double now) {
+    if (s->link != PEAK_LINK_ONLINE || !(s->have & PEAK_HAVE_DABS)) return;
+    if (!g_cl.known || memcmp(g_cl.addr, s->address, 6)) {
+        char k[40]; memcpy(g_cl.addr, s->address, 6); g_cl.known = true; g_dirty = true;
+        clean_key(k, sizeof k, "cleaned"); g_cl.base = phone_pref_int(k, -1); clean_key(k, sizeof k, "reminded"); g_cl.said = phone_pref_int(k, 0);
+    }
+    g_cl.dabs = (int)s->dabs;
+    if (g_cl.base < 0 || g_cl.base > g_cl.dabs) clean_set(g_cl.dabs, 0);   // a Puffco not counted before, or one that counts from 0 again: from here on
+    if (!g_clean_every || ((s->have & PEAK_HAVE_STATE) && peak_is_heating(s->state))) return;   // (not in the middle of a dab)
+    int since = g_cl.dabs - g_cl.base;
+    if (since / g_clean_every <= g_cl.said) return;
+    char b[64]; snprintf(b, sizeof b, "Time to Clean Your Puffco: %d Dabs", since);
+    clean_set(g_cl.base, since / g_clean_every); alert(A_CLEAN, b, now);
+}
+static void clean_event(int e, bool left) {
+    if (e == EV_PUFFCO_CLEANED) { if (g_cl.known) { clean_set(g_cl.dabs, 0); phone_log("cleaned at %d dabs", g_cl.dabs); } return; }
+    int i = 0; while (i < CLEAN_STEPS_N - 1 && CLEAN_STEPS[i] < g_clean_every) i++;
+    g_clean_every = CLEAN_STEPS[(i + (left ? CLEAN_STEPS_N - 1 : 1)) % CLEAN_STEPS_N];
+    phone_pref_set_int("clean_every", g_clean_every); g_dirty = true;
+    if (g_cl.known && g_clean_every) clean_set(g_cl.base, (g_cl.dabs - g_cl.base) / g_clean_every);   // (one already due shows on its row)
+}
+static void clean_row(void) {
+    char a[24] = "Off", b[32] = "--"; int since = g_cl.dabs - g_cl.base, more = g_clean_every - since;
+    if (g_clean_every) snprintf(a, sizeof a, "%d Dabs", g_clean_every);
+    if (g_cl.known && !g_clean_every) snprintf(b, sizeof b, since == 1 ? "%d Dab Ago" : "%d Dabs Ago", since);
+    else if (g_cl.known) { if (more > 0) snprintf(b, sizeof b, more == 1 ? "%d Dab Left" : "%d Dabs Left", more); else snprintf(b, sizeof b, "Due Now"); }
+    phone_list_row(0, ROW_CARE, 0, a, b);
+}
+
 // today's, the run of days up to today (or yesterday, while today has none yet), the longest run, and a day's average
 // over the days since the first one counted (30 at most)
 static void hist_stats(int *tod, int *streak, int *best, float *avg, int vals[CHART_DAYS]) {
@@ -852,7 +1417,7 @@ static void hist_stats(int *tod, int *streak, int *best, float *avg, int vals[CH
 static struct { double t0, frame_at; bool still; unsigned ver; bool shapes; /* the shortcuts' shapes are on PIC_ART2 */ } g_chart;
 static void chart_tick(double now) {
     if (g_page != PG_STATS || phone_shown() != 1) return;
-    if (!g_chart.shapes) {                                         // (the colour wheel paints that quarter too)
+    if (!g_chart.shapes) {                                         // (the colour palette paints that quarter too)
         static uint8_t bc7[TILE_BC7]; static bool drawn;
         if (!drawn) { pic_shapes(bc7); drawn = true; }
         phone_picture(PIC_ART0 + 2, bc7, TILE_BC7); g_chart.shapes = true;
@@ -902,7 +1467,7 @@ static void home_texts(const peak_snapshot *s, double now) {
         snprintf(b, sizeof b, "%.0f°", g_celsius ? g_h.temp : peak_fahrenheit(g_h.temp)); T(0, b);
         if (tgt > 1) { temp_text(t, sizeof t, tgt, true); snprintf(b, sizeof b, "HEATING TO %s", t); T(9, b); } else T(9, "HEATING UP");
     } else if (g_h.mode == HERO_ACTIVE) {
-        if (s->cycle_start && s->cycle_length > 0) {                 // an estimate: the device doesn't report it
+        if (s->cycle_start && s->cycle_length > 0) {                 // (the Puffco's own count; an estimate on one that keeps it to itself)
             float left = s->cycle_length - (float)(now - s->cycle_start);
             time_text(b, sizeof b, left > 0 ? left : 0); T(0, b);
         } else { snprintf(b, sizeof b, "%.0f°", g_celsius ? g_h.temp : peak_fahrenheit(g_h.temp)); T(0, g_h.temp_ok ? b : " "); }
@@ -933,7 +1498,7 @@ static void home_texts(const peak_snapshot *s, double now) {
     I(0, (ok & PEAK_HAVE_BATTERY) ? (int)(s->battery + 0.5f) : 0);
     if (ok & PEAK_HAVE_BATTERY) snprintf(b, sizeof b, "%.0f%%", s->battery); else snprintf(b, sizeof b, "--");
     T(6, b);
-    T(1, !(ok & PEAK_HAVE_BATTERY) ? " " : !(ok & PEAK_HAVE_CHARGE) ? " " : s->charge <= 1 ? "Charging" : s->charge == 2 ? "Full" : "On Battery");
+    battery_line(s, ok, b, sizeof b); T(1, b);
     temp_text(b, sizeof b, g_h.temp_ok ? g_h.temp : 0, on && g_h.temp_ok); T(7, b);
     if (!(ok & PEAK_HAVE_HEATER)) { T(4, " "); I(4, 0); }
     else {
@@ -969,7 +1534,7 @@ static void status_row(const peak_snapshot *s, double now) {             // Home
     wrap_em(b, sizeof b, m, EM(ROW_W, T15), 2);
     phone_list_row(0, ROW_STATUS, 0, b, "");
 }
-static void profiles_rows(const peak_snapshot *s) {                      // Profiles: the list's rows 0..3 (the chooser has them while it is up)
+static void profiles_rows(const peak_snapshot *s, double now) {          // Profiles: the list's rows 0..7 (the chooser has them while it is up)
     bool on = s->link == PEAK_LINK_ONLINE;
     for (int i = 0; i < PEAK_PROFILES; i++) {
         const peak_profile *p = &s->profiles[i]; char nm[48] = "", cut[40] = "", heat[40], sub[64];
@@ -978,12 +1543,24 @@ static void profiles_rows(const peak_snapshot *s) {                      // Prof
         profile_line(s, i, heat, sizeof heat);
         bool used = on && (s->have & PEAK_HAVE_PROFILE) && s->profile == i;
         snprintf(sub, sizeof sub, "%s%s", heat, used ? ", In Use" : "");
+        if (g_swap.on && g_swap.asked && i == g_swap.to) snprintf(sub, sizeof sub, "Swapping...");
         phone_list_row(0, i, 0, nm, sub);
     }
+    for (int k = 0; k < STORED; k++) {                           // the PS5's
+        const peak_profile *p = &g_more[k].p; int row = PEAK_PROFILES + k; char nm[48] = "", cut[40], t[16], m[16], sub[64];
+        name_cut(cut, sizeof cut, p->name); fit_em(nm, sizeof nm, cut, EM(600, T17));
+        if (!nm[0]) snprintf(nm, sizeof nm, "Profile %d", row + 1);
+        temp_text(t, sizeof t, p->temp, true); time_text(m, sizeof m, p->time); snprintf(sub, sizeof sub, "%s for %s", t, m);
+        if (g_swap.on && g_swap.k == k) snprintf(sub, sizeof sub, g_swap.asked ? "Swapping..." : "Swap Not Finished: Press It Again");
+        if (now < g_pm.until && g_pm.row == row) snprintf(sub, sizeof sub, "%s", g_pm.text);
+        else if (!g_more[k].used) snprintf(sub, sizeof sub, "Keep a Copy of the One in Use");
+        phone_list_row(0, row, 0, g_more[k].used ? nm : "Empty", sub);
+    }
+    more_values();
 }
 static void lights_texts(const peak_snapshot *s, double now) {
     char b[160]; bool on = s->link == PEAK_LINK_ONLINE; unsigned ok = on ? s->have : 0;
-    I(0, (on && s->lantern ? 1 : 0) | ((ok & PEAK_HAVE_STEALTH) && s->stealth ? 2 : 0));
+    I(0, (on && s->lantern ? 1 : 0) | ((ok & PEAK_HAVE_STEALTH) && s->stealth ? 2 : 0) | (on && s->extra_bright ? 4 : 0));
     light_text(s, PEAK_LIGHT_LANTERN, b, sizeof b); T(6, b);
     T(7, on && s->lights[PEAK_LIGHT_LANTERN].readable ? peak_mood_name(lm_mood(s)) : "--");
     { char t[8]; tempo_text(&s->lights[PEAK_LIGHT_LANTERN], on, g_ltp.tempo, t, sizeof t); T(8, t); }
@@ -992,7 +1569,10 @@ static void lights_texts(const peak_snapshot *s, double now) {
         snprintf(b, sizeof b, "%d%%", (m * 100 + 127) / 255);
     } else snprintf(b, sizeof b, "--");
     T(1, b);
-    fit_em(b, sizeof b, !on ? "Not Connected" : now < g_note_until ? g_note : status_text(s->status), EM(ROW_W, T13));   // what the last press did
+    // what the last press did; once that was the lantern, when it goes out
+    char off[64]; bool lit = on && s->lantern && s->lantern_left > 0 && (!strncmp(s->status, "Lantern", 7) || !strncmp(s->status, "Connected", 9));
+    if (lit) { char t[24]; span_text(t, sizeof t, s->lantern_left); snprintf(off, sizeof off, "Lantern Turns Off in %s", t); }
+    fit_em(b, sizeof b, !on ? "Not Connected" : now < g_note_until ? g_note : lit ? off : status_text(s->status), EM(ROW_W, T13));
     T(5, b);
 }
 static void stats_texts(const peak_snapshot *s) {
@@ -1021,13 +1601,14 @@ static void stats_texts(const peak_snapshot *s) {
 static void ui_texts(const peak_snapshot *s, double now) {
     bool on = s->link == PEAK_LINK_ONLINE;
     I(1, 100); I(2, on); I(6, on);
-    if (g_ch == CH_NONE) { profiles_rows(s); status_row(s, now); phone_list_count(0, LIST_ROWS); }
+    if (g_ch == CH_NONE) { profiles_rows(s, now); status_row(s, now); clean_row(); set_rows(s); phone_list_count(0, LIST_ROWS); }
     switch (g_page) {
     case PG_HOME: home_texts(s, now); break;
     case PG_LIGHTS: lights_texts(s, now); break;
     case PG_STATS: stats_texts(s); break;
     case PG_EDIT: if (g_ed.open) ed_texts(s); break;
     case PG_COLOR: if (g_col.open) col_texts(s); break;
+    case PG_BOOST: if (g_bo.open) bo_texts(s); break;
     }
 }
 
@@ -1038,8 +1619,13 @@ void app_init(void) {
     phone_list_row(0, ROW_STATUS, 0, "Starting...", ""); phone_list_row(0, ROW_WORD, 0, " ", ""); phone_list_count(0, LIST_ROWS);
     g_celsius = phone_pref_int("celsius", 0) != 0;
     g_shortcut = phone_pref_int("shortcut", 0) != 0;
+    g_clean_every = phone_pref_int("clean_every", 20); if (g_clean_every < 0) g_clean_every = 0;
+    g_lantern_min = phone_pref_int("lantern_min", 120); if (g_lantern_min < 1) g_lantern_min = 120;
     hist_load();
-    g_ps = peak_session_new(&(peak_host){ .log = host_log, .clock = host_clock, .folder = phone_dir(), .app = APP_NAME " " APP_VERSION });
+    more_load();
+    my_load();
+    g_ps = peak_session_new(&(peak_host){ .log = host_log, .clock = host_clock, .take_chip = host_take_chip, .give_chip = host_give_chip,
+                                       .folder = phone_dir(), .app = APP_NAME " " APP_VERSION });
     if (!g_ps) { phone_log("no memory for the backend"); exit(1); }
 #ifndef FRUITDABS_TEST                     // (tests/test_ui.c plays the backend's worker itself)
     if (peak_session_start_console(g_ps) != 0) phone_log("the Bluetooth thread did not start");
@@ -1105,13 +1691,33 @@ void app_tick(double now) {
                 snprintf(b, sizeof b, "Battery at %.0f%%. Time to charge it", s.battery); alert(A_BATTERY, b, now);
             }
         }
+        // full on the charger, once per charge: it has to be seen charging first, and below 95 % (one that is topped up
+        // on the charger goes back and forth). One that says "done" when it is full (4, also for "unplugged") counts too
+        static bool filling;
+        bool limited = (ok & PEAK_HAVE_CHARGE_LIMIT) && limit_of(&s) < 100;   // (then it stops there, and may say "stopped")
+        float most = limited ? (float)limit_of(&s) : 100;
+        if ((ok & PEAK_HAVE_CHARGE) && (ok & PEAK_HAVE_BATTERY)) {
+            if (s.charge <= PEAK_CHARGE_TOPPING_UP) { if (s.battery <= most - 5) filling = true; }
+            else if (s.charge != PEAK_CHARGE_STOPPED || (limited && s.battery >= most - 1.5f)) {
+                if (limited) snprintf(b, sizeof b, "Charged to %.0f%%", s.battery); else snprintf(b, sizeof b, "Fully Charged");
+                if (filling && (s.charge == PEAK_CHARGE_FULL || s.battery >= most - 1.5f)) alert(A_FULL, b, now);
+                filling = false;
+            }
+        }
         shortcut_tick(&s, now);
+        clean_tick(&s, now);
         alerts_tick(now);
+        sv_tick(&s, now);
+        swap_tick(&s, now);
         ed_tick(&s, now);
+        bo_tick(&s);
+        if (g_back_at && now >= g_back_at) { g_back_at = 0; phone_list_focus(0, g_back); }
         lm_tick(&s, now);
         ltp_tick(&s, now);
+        set_tick(&s, now);
         hist_tick(&s);
         dots_tick(&s, now);
+        if (g_ch == CH_SCANNING && strcmp(s.in_use_by, g_ch_user)) ch_scan_row(s.in_use_by);
         if (s.offer != g_found_seen) {                           // the scan is done: the list
             g_found_seen = s.offer;
             if (g_ch == CH_SCANNING) {                               // (not for a list that was left meanwhile)
@@ -1143,20 +1749,24 @@ void app_tick(double now) {
 // the page an event's row is on: a press counts only while its page is on screen (or on its way: show_page)
 static int ev_page(int e) {
     switch (e) {
-    case EV_PUFFCO_START: case EV_PUFFCO_BOOST: case EV_PUFFCO_STOP: case EV_PUFFCO_SWITCH:
+    case EV_PUFFCO_START: case EV_PUFFCO_BOOST: case EV_PUFFCO_STOP: case EV_PUFFCO_SWITCH: case EV_PUFFCO_ADDHEAT: case EV_PUFFCO_ADDTIME:
     case EV_PUFFCO_RENAME: case EV_PUFFCO_DISCONNECT: case EV_PUFFCO_FORGET: case EV_PUFFCO_POWEROFF: return PG_HOME;
-    case EV_PUFFCO_PROF0: case EV_PUFFCO_PROF1: case EV_PUFFCO_PROF2: case EV_PUFFCO_PROF3: case EV_PUFFCO_EDIT: return PG_PROFILES;
-    case EV_PUFFCO_LANTERN: case EV_PUFFCO_LCOLOR: case EV_PUFFCO_LMOOD: case EV_PUFFCO_LTEMPO: case EV_PUFFCO_BRT: case EV_PUFFCO_STEALTH: return PG_LIGHTS;
-    case EV_PUFFCO_UNITS: case EV_PUFFCO_SHORTCUT: return PG_STATS;
+    case EV_PUFFCO_PROF0: case EV_PUFFCO_PROF1: case EV_PUFFCO_PROF2: case EV_PUFFCO_PROF3:
+    case EV_PUFFCO_PROF4: case EV_PUFFCO_PROF5: case EV_PUFFCO_PROF6: case EV_PUFFCO_PROF7: case EV_PUFFCO_EDIT: case EV_PUFFCO_BOPEN: case EV_PUFFCO_READY: return PG_PROFILES;
+    case EV_PUFFCO_BPROF: case EV_PUFFCO_BTEMP: case EV_PUFFCO_BTIME: case EV_PUFFCO_BSAVE: case EV_PUFFCO_BALL: return PG_BOOST;
+    case EV_PUFFCO_LANTERN: case EV_PUFFCO_LCOLOR: case EV_PUFFCO_LMOOD: case EV_PUFFCO_LTEMPO: case EV_PUFFCO_BRT: case EV_PUFFCO_STEALTH:
+    case EV_PUFFCO_LTIME: case EV_PUFFCO_XBRIGHT: return PG_LIGHTS;
+    case EV_PUFFCO_UNITS: case EV_PUFFCO_SHORTCUT: case EV_PUFFCO_CEVERY: case EV_PUFFCO_CLEANED: case EV_PUFFCO_CLIMIT: return PG_STATS;
     case EV_PUFFCO_EPROF: case EV_PUFFCO_ETEMP: case EV_PUFFCO_ETIME: case EV_PUFFCO_ECOLOR: case EV_PUFFCO_EMOOD: case EV_PUFFCO_ETEMPO: case EV_PUFFCO_ENAME: case EV_PUFFCO_ESAVE: return PG_EDIT;
-    case EV_PUFFCO_HUE: case EV_PUFFCO_SAT: case EV_PUFFCO_VAL: case EV_PUFFCO_PRESET: case EV_PUFFCO_CSAVE: case EV_PUFFCO_CCANCEL: return PG_COLOR;
+    case EV_PUFFCO_HUE: case EV_PUFFCO_SAT: case EV_PUFFCO_VAL: case EV_PUFFCO_CSAVE: case EV_PUFFCO_CCANCEL: case EV_PUFFCO_CMINE: return PG_COLOR;
     }
+    int row; if (pal_event(e, &row) != PAL_NONE) return PG_COLOR;
     return -1;
 }
 
 void app_event(int ev) {
     double now = phone_now();
-    if (ev == PHONE_EV_SHOWN) { peak_set_on_screen(g_ps, true); g_dirty = true; hero_hide(); hero_fresh(); g_chart.t0 = now; g_chart.still = false; g_chart.shapes = false; g_nm.painted = false; return; }
+    if (ev == PHONE_EV_SHOWN) { peak_set_on_screen(g_ps, true); g_dirty = true; hero_hide(); hero_fresh(); g_chart.t0 = now; g_chart.still = false; g_chart.shapes = false; g_nm.painted = false; more_hide(); return; }
     if (ev == PHONE_EV_HIDDEN) {
         peak_set_on_screen(g_ps, false); hero_hide();
         if (g_start_at) { g_start_at = 0; phone_log("Start dropped: the phone was put away"); }
@@ -1164,7 +1774,13 @@ void app_event(int ev) {
     }
     if (ev == PHONE_EV_GAME) { g_feed_addr = 0; g_pad_addr = 0; g_pad_known = -1; g_chord = 0; return; }   // another game process: ask again
     if (ev == PHONE_EV_TEXT) { if (g_rename) rename_typed(now); else ed_named(); return; }
-    if (ev == EV_LOOK_NOP) return;                               // (the places where Cross does nothing)
+    if (ev == EV_LOOK_NOP || ev == EV_FB_LINKF || ev == EV_FB_TABF) return;   // (the places where Cross does nothing; the host's own, from an older one)
+    int row;                                                     // the selector moved on the colour page: not a press
+    if (ev == EV_PUFFCO_PFOFF || pal_event(ev, &row) == PAL_FOCUS) {
+        if (!g_col.open || g_page != PG_COLOR) return;
+        if (ev == EV_PUFFCO_PFOFF) pal_leave(); else pal_focus(row);
+        return;
+    }
     // Once a Puffco was picked from the list, the phone may send its row again with every Cross on the other pages. Nobody
     // pressed that one: it must not count as the other press that holds Start (or Scan) back.
     if (PHONE_EV_IS_ROW(ev) && g_page != PG_CHOOSE && g_page_req != PG_CHOOSE) return;
@@ -1179,8 +1795,14 @@ void app_event(int ev) {
     if (ev >= PHONE_EV_PAGE(0) && ev < PHONE_EV_PAGE(16)) {
         int n = ev - PHONE_EV_PAGE(0), was = g_page;
         g_page = n; g_page_req = -1;
+        static int next;                                         // (the row to go back to after a page that only passes by)
+        g_back = next ? next : was == PG_EDIT && n == PG_PROFILES ? BACK_EDIT : was == PG_BOOST && n == PG_PROFILES ? BACK_BOOST
+               : was == PG_COLOR && n == PG_EDIT ? BACK_ECOLOR : was == PG_COLOR && n == PG_LIGHTS && !g_col.from_edit ? BACK_LCOLOR : 0;
+        next = 0; g_back_at = g_back ? now + BACK_S : 0;
+        if (!dots_page(n) || !dots_page(was)) more_hide();       // (the art pictures: another page's now, or were)
+        if (n != PG_BOOST) g_bo.open = false;
         // Circle on the colour page goes up to the tab: a profile's colour belongs to the editor, which is still open
-        if (was == PG_COLOR && n == PG_PROFILES && g_col.open && g_col.from_edit && g_ed.open) { g_col.open = false; show_page(PG_EDIT); return; }
+        if (was == PG_COLOR && n == PG_PROFILES && g_col.open && g_col.from_edit && g_ed.open) { g_col.open = false; next = BACK_ECOLOR; g_back_at = 0; show_page(PG_EDIT); return; }
         if (n != PG_COLOR) g_col.open = false;
         if (n != PG_EDIT && n != PG_COLOR && g_ed.open) g_ed.open = false;   // the editor is closed, what it changed is dropped
         if (n != PG_CHOOSE && g_ch != CH_NONE) { g_ch = CH_NONE; post(PEAK_CMD_RESUME); }   // left with no choice made
@@ -1221,13 +1843,21 @@ void app_event(int ev) {
         show_page(PG_EDIT);
         return;
     }
+    if (e == EV_PUFFCO_BOPEN) {                                  // and the boost settings, on the same one
+        peak_snapshot s; peak_read(g_ps, &s);
+        bo_open(&s); bo_texts(&s); show_page(PG_BOOST);
+        return;
+    }
+    if (pg == PG_BOOST) { if (left && (e == EV_PUFFCO_BSAVE || e == EV_PUFFCO_BALL)) return; bo_event(e, left); return; }
+    if (e == EV_PUFFCO_CEVERY || e == EV_PUFFCO_CLEANED) { if (!left || e == EV_PUFFCO_CEVERY) clean_event(e, left); return; }
     if (pg == PG_EDIT) { if (left && (e == EV_PUFFCO_ENAME || e == EV_PUFFCO_ESAVE || e == EV_PUFFCO_ECOLOR)) return; ed_event(e, left); return; }
-    if (pg == PG_COLOR) { if (left && (e == EV_PUFFCO_CSAVE || e == EV_PUFFCO_CCANCEL)) return; col_event(e, left); return; }
+    if (pg == PG_COLOR) { if (left && (e == EV_PUFFCO_CSAVE || e == EV_PUFFCO_CCANCEL || e == EV_PUFFCO_CMINE)) return; col_event(e, left, now); return; }
     if (e == EV_PUFFCO_BRT) { post(left ? PEAK_CMD_DIMMER : PEAK_CMD_BRIGHTER); return; }
+    if (e == EV_PUFFCO_CLIMIT || e == EV_PUFFCO_READY || e == EV_PUFFCO_LTIME) { set_event(e, left, now); return; }
     if (e == EV_PUFFCO_LMOOD) { lm_event(left, now); return; }
     if (e == EV_PUFFCO_LTEMPO) { ltp_event(left, now); return; }
     if (left) return;
-    if (e == EV_PUFFCO_LCOLOR) {                                 // the lantern's colour: the wheel
+    if (e == EV_PUFFCO_LCOLOR) {                                 // the lantern's colour: the palette
         peak_snapshot s; peak_read(g_ps, &s);
         uint8_t rgb[3]; bool mood;
         if (s.link != PEAK_LINK_ONLINE || !s.lights[PEAK_LIGHT_LANTERN].readable) { note("The Lantern's Light Hasn't Been Read Yet", now, 4); return; }
@@ -1235,6 +1865,7 @@ void app_event(int ev) {
         col_open(PEAK_LIGHT_LANTERN, rgb, false);
         return;
     }
+    for (int k = 0; k < STORED; k++) if (e == (int[]){ EV_PUFFCO_PROF4, EV_PUFFCO_PROF5, EV_PUFFCO_PROF6, EV_PUFFCO_PROF7 }[k]) { swap_event(k, now); return; }
     if (e == EV_PUFFCO_SHORTCUT) {
         g_shortcut = !g_shortcut; phone_pref_set_int("shortcut", g_shortcut);
         phone_log("shortcuts %s", g_shortcut ? "on" : "off");
@@ -1253,24 +1884,32 @@ void app_event(int ev) {
         g_forget_armed = 0;
     } else g_off_armed = g_forget_armed = 0;
     if (e == EV_PUFFCO_STOP) { g_stop_at = now; note("Stopping...", now, 3); }
-    if (e == EV_PUFFCO_BOOST) {                                  // (the Puffco says yes to a boost at any time, and boosts only at temperature)
+    if (e == EV_PUFFCO_BOOST || e == EV_PUFFCO_ADDHEAT || e == EV_PUFFCO_ADDTIME) {   // (only at temperature)
         peak_snapshot s; peak_read(g_ps, &s);
         if (s.link == PEAK_LINK_ONLINE && (s.have & PEAK_HAVE_STATE) && s.state != PEAK_STATE_ACTIVE) {
             note(s.state == PEAK_STATE_PREHEAT ? "Not at Temperature Yet" : "Not Heating", now, 3);
-            phone_log("boost not sent: state %d", s.state);
+            phone_log("%s not sent: state %d", e == EV_PUFFCO_BOOST ? "boost" : "more", s.state);
             return;
         }
-        g_boost_at = now; note("Boosting...", now, 3);
+        g_boost_at = now; note(e == EV_PUFFCO_BOOST ? "Boosting..." : e == EV_PUFFCO_ADDHEAT ? "Adding Heat..." : "Adding Time...", now, 3);
+    }
+    if (e == EV_PUFFCO_XBRIGHT) {                                // it takes a few seconds: another press meanwhile would turn it back
+        static double sent; peak_snapshot s; peak_read(g_ps, &s);
+        if (peak_waiting(g_ps) || (now - sent < 20 && !strncmp(s.status, "Changing", 8))) return;
+        sent = now;
     }
     peak_command w = { .kind = PEAK_CMD_NONE };
     switch (e) {
+    case EV_PUFFCO_ADDHEAT: w.kind = PEAK_CMD_ADD_HEAT; w.temp = g_celsius ? 5 : 10 / 1.8f; break;
+    case EV_PUFFCO_ADDTIME: w.kind = PEAK_CMD_ADD_TIME; w.time = 10; break;
+    case EV_PUFFCO_XBRIGHT: w.kind = PEAK_CMD_EXTRA_BRIGHT; break;
     case EV_PUFFCO_DISCONNECT: w.kind = PEAK_CMD_DISCONNECT; break;
     case EV_PUFFCO_FORGET: w.kind = PEAK_CMD_FORGET; break;
     case EV_PUFFCO_BOOST: w.kind = PEAK_CMD_BOOST; break;
     case EV_PUFFCO_STOP: w.kind = PEAK_CMD_STOP; break;
     case EV_PUFFCO_POWEROFF: w.kind = PEAK_CMD_POWER_OFF; break;
     case EV_PUFFCO_STEALTH: w.kind = PEAK_CMD_STEALTH; break;
-    case EV_PUFFCO_LANTERN: w.kind = PEAK_CMD_LANTERN; break;
+    case EV_PUFFCO_LANTERN: w.kind = PEAK_CMD_LANTERN; w.time = 60.f * (float)g_lantern_min; g_lantern_at = 0; break;
     case EV_PUFFCO_PROF0: case EV_PUFFCO_PROF1: case EV_PUFFCO_PROF2: case EV_PUFFCO_PROF3:
         w.kind = PEAK_CMD_SELECT;
         w.profile = e == EV_PUFFCO_PROF0 ? 0 : e == EV_PUFFCO_PROF1 ? 1 : e == EV_PUFFCO_PROF2 ? 2 : 3;

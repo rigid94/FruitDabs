@@ -29,6 +29,7 @@ struct bt_transport; /* bt/bt_transport.h: the console's chip or the simulator *
 #define PEAK_RENAME_MAX 29 /* bytes a new device name may have */
 #define PEAK_FIRMWARE_MAX 15
 #define PEAK_STATUS_MAX 63
+#define PEAK_USER_MAX 31 /* the name of another app that has the chip */
 #define PEAK_RUN_MAX 32          /* the most colours a light plays            */
 #define PEAK_FOUND_MAX 6         /* the most Puffcos one scan lists           */
 #define PEAK_REMEMBERED_MAX 4
@@ -39,6 +40,10 @@ struct bt_transport; /* bt/bt_transport.h: the console's chip or the simulator *
 #define PEAK_TEMP_MAX_C 326.67f  /* 620 F */
 #define PEAK_TIME_MIN_S 15.0f
 #define PEAK_TIME_MAX_S 120.0f
+#define PEAK_BOOST_TEMP_MIN_C 0.5555556f /* 1 F  */
+#define PEAK_BOOST_TEMP_MAX_C 20.0f      /* 36 F */
+#define PEAK_BOOST_TIME_MIN_S 1.0f
+#define PEAK_BOOST_TIME_MAX_S 60.0f
 /* What the pages offer for a tempo. */
 #define PEAK_TEMPO_MIN 8
 #define PEAK_TEMPO_MAX 96
@@ -174,7 +179,11 @@ enum {
     PEAK_HAVE_STEALTH = 1 << 9,
     PEAK_HAVE_BRIGHTNESS = 1 << 10,
     PEAK_HAVE_CHAMBER = 1 << 11,
-    PEAK_HAVE_DABS = 1 << 12
+    PEAK_HAVE_DABS = 1 << 12,
+    PEAK_HAVE_DABS_LEFT = 1 << 13,
+    PEAK_HAVE_TO_FULL = 1 << 14,
+    PEAK_HAVE_CHARGE_LIMIT = 1 << 15,
+    PEAK_HAVE_READY_MODE = 1 << 16
 };
 
 typedef struct peak_profile {
@@ -182,6 +191,12 @@ typedef struct peak_profile {
     char name[PEAK_PROFILE_NAME_MAX + 1];
     float temp; /* degrees Celsius */
     float time; /* seconds         */
+    /* What a boost adds. Read after the profiles and their lights; a
+     * device that has no such settings refuses, and no_boost says so. With
+     * neither flag they have not been read yet. */
+    bool has_boost, no_boost;
+    float boost_temp; /* degrees Celsius more */
+    float boost_time; /* seconds more         */
 } peak_profile;
 
 /* A Puffco heard by a scan. */
@@ -198,6 +213,7 @@ typedef struct peak_snapshot {
 
     peak_link_state link;
     char status[PEAK_STATUS_MAX + 1];
+    char in_use_by[PEAK_USER_MAX + 1]; /* the app that has the Bluetooth chip while this one waits for it; "": not waiting */
     char name[PEAK_DEVICE_NAME_MAX + 1]; /* "": no Puffco yet */
     char firmware[PEAK_FIRMWARE_MAX + 1];
     uint8_t address[6]; /* of the connected device; valid while name is set */
@@ -223,6 +239,14 @@ typedef struct peak_snapshot {
 
     double cycle_start; /* host clock, when "at temperature" began; 0: none */
     float cycle_length; /* seconds; 0: unknown */
+    bool cycle_told;    /* both are the device's own count, not an estimate */
+
+    float dabs_left;    /* on this charge, the device's own guess */
+    float to_full;      /* seconds; 0: not charging, or it does not say */
+    float charge_limit; /* percent at which charging stops */
+    int8_t ready_mode;  /* 0 to 3: the profile that starts when it is lifted off its dock; -1: off */
+    float lantern_left; /* seconds until the lantern goes out by itself; 0: it does not say */
+    bool extra_bright;  /* white is mixed into the lights; lights[] has the colours chosen */
 
     peak_profile profiles[PEAK_PROFILES];
     peak_light lights[PEAK_LIGHTS];
@@ -278,12 +302,18 @@ typedef enum peak_command_kind {
     PEAK_CMD_STEALTH,    /* toggle   */
     PEAK_CMD_BRIGHTER,
     PEAK_CMD_DIMMER,
-    PEAK_CMD_LANTERN,    /* toggle   */
+    PEAK_CMD_LANTERN,    /* toggle; .time: seconds until it goes out, 0: as the device likes */
     PEAK_CMD_POWER_OFF,
     PEAK_CMD_SAVE,          /* .profile, .parts and what they name */
     PEAK_CMD_LANTERN_LIGHT, /* .colour, .mood */
     PEAK_CMD_LANTERN_TEMPO, /* .tempo */
-    PEAK_CMD_RENAME         /* .name, the device's own */
+    PEAK_CMD_RENAME,        /* .name, the device's own */
+    PEAK_CMD_ADD_HEAT,      /* .temp, degrees C more, for the cycle that runs */
+    PEAK_CMD_ADD_TIME,      /* .time, seconds more, the same */
+    PEAK_CMD_LANTERN_TIME,  /* .time, seconds from now until the lantern goes out */
+    PEAK_CMD_CHARGE_LIMIT,  /* .percent */
+    PEAK_CMD_READY_MODE,    /* .profile, or PEAK_READY_OFF */
+    PEAK_CMD_EXTRA_BRIGHT   /* toggle */
 } peak_command_kind;
 
 /* What a save contains. */
@@ -292,8 +322,15 @@ enum {
     PEAK_SAVE_TEMP = 2,  /* .temp            */
     PEAK_SAVE_TIME = 4,  /* .time            */
     PEAK_SAVE_LIGHT = 8, /* .colour and .mood */
-    PEAK_SAVE_TEMPO = 16 /* .tempo           */
+    PEAK_SAVE_TEMPO = 16, /* .tempo          */
+    PEAK_SAVE_RUN = 32,  /* .run and .run_count: the light's colours one by
+                          * one, in place of PEAK_SAVE_LIGHT */
+    PEAK_SAVE_BOOST = 64 /* .boost_temp and .boost_time */
 };
+
+#define PEAK_READY_OFF 0xFF
+#define PEAK_LIMIT_MIN 50 /* percent */
+#define PEAK_HOTTEST_C 340.0f /* 644 F, the most Puffco's own app asks for */
 
 typedef struct peak_command {
     peak_command_kind kind;
@@ -304,6 +341,10 @@ typedef struct peak_command {
     peak_rgb colour;
     float temp; /* degrees Celsius */
     float time; /* seconds         */
+    float boost_temp, boost_time;
+    float percent;
+    uint8_t run_count;            /* 1 to 32; stretched to what the light plays */
+    peak_rgb run[PEAK_RUN_MAX];
     char name[PEAK_PROFILE_NAME_MAX + 1];
     peak_found pick; /* address, address_type and name are used */
 } peak_command;
@@ -314,12 +355,19 @@ typedef struct peak_session peak_session;
 
 /* What the host gives the backend. Copied; any pointer may be NULL. */
 typedef struct peak_host {
-    void *arg; /* handed to both functions */
+    void *arg; /* handed to all of them */
     /* One line for the app's log. Called from the worker's thread. */
     void (*log)(void *arg, const char *line);
     /* The clock the pages' tick receives, in seconds. Called from the
      * worker's thread. NULL: the transport's clock. */
     double (*clock)(void *arg);
+    /* The Bluetooth chip serves one app at a time. take_chip is asked before
+     * the chip is opened: 0, it is ours until give_chip; 1, another app has
+     * it, whose name goes to who (cap bytes); negative, nobody can say, and
+     * the chip is used all the same. give_chip is called once the chip is
+     * closed. Both from the worker's thread. NULL: the chip is always ours. */
+    int (*take_chip)(void *arg, char *who, size_t cap);
+    void (*give_chip)(void *arg);
     /* Folder for the remembered devices and bt.log. NULL: nothing is kept. */
     const char *folder;
     /* The app's name and version, the first line of each run in bt.log. */
@@ -328,6 +376,7 @@ typedef struct peak_host {
 
 #define PEAK_STORE_FILE "puffcos.txt"
 #define PEAK_LOG_FILE "bt.log"
+#define PEAK_BRIGHT_FILE "bright.txt" /* the colours behind Extra Bright's paler ones */
 #define PEAK_LINK_FILE "link.txt" /* there while a link is up, see API.md */
 
 /* A session without a worker: nothing is opened, read or started. NULL only

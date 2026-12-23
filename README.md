@@ -7,9 +7,12 @@ No dongle and no real phone in between. A [FruitBasket](https://github.com/hadob
 
 **2.0 is an entire rewrite.** It has a superior new Bluetooth engine that fixes all the known connection and disconnection
 issues of 1.x, new pages, and moving pictures. **2.1** makes its notifications show up everywhere in the game, the TV and
-first-person inspect view included.
+first-person inspect view included. **3.0** adds a color palette, eight heat profiles, boost settings, more heat or time in the
+middle of a dab, a real countdown and Bluetooth that other FruitBasket apps can share.
 
 <img src="screenshot.jpg" alt="FruitDabs on the phone in GTA VI: Home with the Puffco, its profile, battery and bowl">
+
+*The phone is a real screenshot of 3.0's Home page. The Puffco and the hand that holds it were added to the picture.*
 
 Not affiliated with Puffco, Rockstar Games, Take-Two or Sony. "Puffco" and "Peak Pro" are named only to say what
 the app works with.
@@ -19,7 +22,9 @@ the app works with.
 Send `install-fruitdabs.elf` from the [latest release](https://github.com/rigid94/FruitDabs/releases/latest) to the
 console's ELF loader (port 9021) with FruitBasket 0.3.0 or newer running. It takes one of FruitBasket's app slots.
 
-Do not run it next to another PS5 Bluetooth payload (GhostTooth, HearBridge, BlueV...). Only one program can drive the Bluetooth controller the app uses.
+Only one program can drive the PS5's Bluetooth controller at a time. FruitBasket apps that claim it take turns: see
+[Sharing Bluetooth](#sharing-bluetooth-with-other-apps). Do not run FruitDabs next to a Bluetooth payload that isn't a FruitBasket app (GhostTooth,
+HearBridge, BlueV...): those don't know about the claim.
 
 ## First pairing (once)
 
@@ -34,10 +39,10 @@ Puffco comes back in range.
 
 | Tab | What's there |
 |---|---|
-| **Home** | A moving picture of a Peak Pro inside a ring of light. The ring, the band along the device's foot and its glass take the color of the profile in use; a mood light's colors go round the ring. Under it the name, what the Puffco is doing, the profile in use with **Start** (**Scan** while no Puffco is connected), **Boost** and **Stop Heating** side by side, the battery and the bowl's temperature. Then the connection: Rename, Switch Puffco, Disconnect, Forget, Power Off |
-| **Profiles** | The four profiles on the Puffco, each with a dot in its light's color, its temperature and time, and a ring round the one in use: choose one to switch to it. **Edit Profiles** |
-| **Lights** | Lantern on / off, its color, its mood light and the mood's tempo, brightness, stealth mode |
-| **Stats** | Lifetime dabs, dabs a day, a chart of the last 14 days, today, streaks, this session. Firmware and chamber. **°F / °C**, **Shortcuts on / off** |
+| **Home** | A moving picture of a Peak Pro inside a ring of light. The ring, the band along the device's foot and its glass take the color of the profile in use; a mood light's colors go round the ring. Under it the name, what the Puffco is doing, the profile in use with **Start** (**Scan** while no Puffco is connected), **Boost**, **+10°F**, **+10 Sec** and **Stop** in a row, the battery and the bowl's temperature. Then the connection: Rename, Switch Puffco, Disconnect, Forget, Power Off |
+| **Profiles** | **Edit Profiles** and **Boost Settings** on top. Then up to eight profiles: the four on the Puffco, each with a dot in its light's color, its temperature and time, and a ring round the one in use: choose one to switch to it. Under them **Ready Mode**, and four more profiles kept on the PS5 |
+| **Lights** | Lantern on / off, its color, its mood light and the mood's tempo, when it turns off, brightness, **Extra Bright**, stealth mode |
+| **Stats** | Lifetime dabs, dabs a day, a chart of the last 14 days, today, streaks, this session. The cleaning reminder. The charge limit. Firmware and chamber. **°F / °C**, **Shortcuts on / off** |
 
 - **The heat screen:** while the Puffco heats up, Home's picture becomes a dial that fills as the temperature
   climbs, with the temperature over it. At temperature it turns to vapor and counts the time down, and a cycle that
@@ -50,7 +55,18 @@ Puffco comes back in range.
   Cross does nothing.
 - When the Puffco reaches temperature the game shows a **Ready to Dab** notification and 3 seconds later **Cheers!**,
   with the phone open or put away.
-- A battery at 15% or less gets one **Time to charge it** notification per discharge.
+- A battery at 15% or less gets one **Time to charge it** notification per discharge, and a battery that fills up while
+  the app is connected gets one **Fully Charged**.
+- **Eight profiles:** the Puffco itself holds four. The four under **On the PS5** wait in the app's folder
+  (`profiles.txt`), each with its name, temperature, time, light, tempo and boost settings. Cross on an empty one keeps a copy of
+  the profile in use there. Cross on a filled one swaps it with the profile in use, so the Puffco gets it and the PS5 keeps
+  what the Puffco had. Both are written to the file before anything is sent: a swap that is cut off loses neither, and the row
+  says **Swap Not Finished: Press It Again**. Not while it heats.
+- **Boost Settings** (Profiles): how much heat (2-36 °F or 1-20 °C) and time (0:05-1:00) a boost adds, for each profile.
+  **Save** writes it for the one shown, **Save to All Profiles** for every one, on the Puffco and on the PS5. A Puffco
+  whose firmware keeps no such settings says so.
+- **Cleaning** (Stats): a **Time to Clean Your Puffco** notification every 20 dabs, or as often as you set it (10 to 100, or
+  Off). It waits for a running heat cycle to end. **I Cleaned It** starts the count again. Each Puffco has its own count.
 - While the game hides its own display (watching the TV, or first-person inspect view), it would hold notifications back
   and play them all afterwards. They come as the PS5's own popup then, and also if FruitBasket's game notifications are off.
 - **Scan** opens **Puffcos in Range** at once: it says it is scanning, then lists the Puffcos it heard,
@@ -64,14 +80,15 @@ Puffco comes back in range.
 - **Switch Puffco** does the same while connected. The app remembers up to four Puffcos it has paired with (the
   list says **Paired**), so going back to one needs no pairing mode. **Forget This Puffco** drops only the one in
   use, and asks for a second press within 3 seconds. So does **Power Off**.
-- **Edit Profiles** (Profiles): step through the four profiles with Left / Right, change the temperature
+- **Edit Profiles** (Profiles): step through the eight profiles with Left / Right, change the temperature
   (400-620 °F, in steps of 5 °F or 2 °C) and the time (0:15-2:00, in steps of 5 s) the same way, and rename one
   with the PS5 keyboard. **Mood Light** steps through the moods, **Tempo** sets how fast a mood plays, and
-  **Color** opens the color wheel. Nothing is written until **Save to the Puffco**, and leaving the page drops what wasn't saved. A save waits for a running
+  **Color** opens the color palette. Nothing is written until **Save**, and leaving the page drops what wasn't saved. A save waits for a running
   heat cycle to end.
-- **The color wheel:** Hue, Saturation and Brightness with Left / Right (hold for bigger steps of hue), ten
-  presets, **Save** and **Cancel**. A marker on the wheel follows what you pick. For a profile, Save takes the
-  color back to the editor; for the lantern it writes it.
+- **The color palette:** 66 colors. Move the frame over them with the D-pad and press Cross to take the one it is on. The
+  bar on top shows the color large, its name over it. For a profile, Cross takes the color back to the editor; for the
+  lantern it writes it. **Fine Tune** under the palette is for a color it doesn't have (white is Saturation at 0%): Hue (hold for bigger steps),
+  Saturation and Brightness with Left / Right, then **Save** or **Cancel**.
 - **Mood Lights** (a profile's in the editor, the lantern's on Lights): Left / Right on **Mood Light** steps
   through **Off** (one color), **Breathe**, **Shift** and **Duo**, which are made from the light's own color, and
   **Rainbow**, **Sunset**, **Ocean**, **Aurora**, **Ember** and **Candy**, which bring their own colors. In the
@@ -93,13 +110,28 @@ Puffco comes back in range.
   hold one more button, nothing else, for a second. L3 + Square starts a heat cycle, L3 + Circle stops it and
   L3 + Cross boosts. The row shows the three buttons as shapes while the shortcuts are on. They need a game version
   FruitBasket's address table covers.
-- **Time left** is an estimate. The Peak Pro doesn't report it, so the app counts down the profile's time from when
-  the cycle reaches "Ready to dab".
+- **Time left** is the Puffco's own count, with every boost and added second in it. On a firmware that keeps it to
+  itself the app counts down the profile's time from when it saw the cycle reach temperature.
+- **Boost, +10°F, +10 Sec** (Home) work while the Puffco is at temperature. **Boost** adds what **Boost Settings** says for
+  the profile in use, and so does L3 + Cross. **+10°F** (+5°C) and **+10 Sec** add just that, for this dab only; press
+  again for more. Heat stops at 644 °F (340 °C).
+- **Battery** (Home) says how many dabs the Puffco thinks are left on this charge, or how long until it is charged.
+- **Charge Limit** (Stats): 50 to 100%, in steps of 5. The Puffco stops charging there, and the notification says **Charged
+  to 80%** instead of **Fully Charged**.
+- **Ready Mode** (Profiles): with a profile chosen, the Puffco **starts heating by itself** when it is lifted off its Power
+  Dock. That is a setting of the Puffco's and works without the app. Off turns it off.
+- **Turn Off After** (Lights): the lantern goes out by itself after 15 or 30 minutes, or 1, 2 or 4 hours.
+- **Extra Bright** (Lights), for more light than 100% gives: it mixes some white into every light, so all of a lamp's LEDs work.
+  Colors get paler. The app goes on showing the colors you chose, keeps them on the PS5 (`bright.txt`) and puts them back
+  when you switch it off. It changes all five lights, which takes a few seconds, and not while it heats. Switch it off before you remove the app.
+- **My Colors:** the row under the palette holds eleven colors of your own. Cross on the **+** puts the color on the bar there,
+  Cross on one of them picks it. **My Colors** below Fine Tune adds the color shown or removes it. With all eleven taken, the oldest makes room.
 
 ## If something's off
 
 | Status | Meaning / fix |
 |---|---|
+| *Bluetooth is in use by ...* | Another FruitBasket app has it. Disconnect there; FruitDabs goes on by itself. *An older FruitDabs* is the copy an update is replacing, gone in a moment |
 | *Bluetooth is busy. Trying again in 2 s...* | Something else holds the PS5's Bluetooth controller, often an older copy of the app on its way out. It is tried for half a minute |
 | *Bluetooth could not be opened. See bt.log.* | It stayed busy. Stop any other Bluetooth payload, then Scan |
 | *Bluetooth was lost. Opening it again...* | The controller went away (seen after the console sat idle). The app opens it again by itself |
@@ -115,6 +147,35 @@ Logs, over FTP: `/data/fruitbasket/apps/fruitdabs/fruitdabs.log` (the app), `bt.
 step and every device each scan heard) and `/data/fruitbasket/phoned/phoned.log` (FruitBasket).
 
 The pairing keys are kept in `puffcos.txt` in the app's folder, in plain text, readable by anything on the console.
+
+## Sharing Bluetooth with other apps
+
+FruitDabs claims Bluetooth the way FruitBasket 0.3.7 added for its apps, so two of them never drive the controller at once.
+
+- While another app has it, FruitDabs says **Bluetooth is in use by** that app, on Home and in **Puffcos in Range**, and
+  leaves the controller alone. It looks again every 2 seconds, and connects or scans by itself once Bluetooth is free.
+- FruitDabs has it while a Puffco is connected and while it scans or connects. It lets go after **Disconnect**,
+  **Forget** or **Power Off**, between two tries for a Puffco that is out of reach, and a minute after a scan if
+  nothing was picked. To hand Bluetooth to another app, choose **Disconnect**.
+- It works with any FruitBasket the app runs on, but only between apps that claim Bluetooth: one built before that does not know.
+
+## What's new in 3.0
+
+- **New home icon:** the Peak Pro in Home's ring of light, in rainbow colors.
+- Shares Bluetooth with other FruitBasket apps: it says which app is using it, waits, and lets go when it is done.
+- **Color palette:** pick a color straight from it with the D-pad and Cross. It replaces the wheel and its Presets row.
+- **Eight heat profiles:** four more, kept on the PS5, that swap with the one in use.
+- **Boost Settings:** the heat and the time a boost adds, for each profile or for all of them.
+- **Fully Charged** notification.
+- **Cleaning reminder** every 20 dabs, or as often as you like (Stats).
+- **Real countdown:** the time left is now the Puffco's own, boosts included.
+- **+10°F** and **+10 Sec** in the middle of a dab, and **Boost** now adds what Boost Settings says.
+- **Battery details:** dabs left on this charge, and the time until it is charged.
+- **Charge Limit**, **Ready Mode** and a timer for the lantern.
+- **My Colors:** a row of your own colors under the palette.
+- **Extra Bright:** more light than 100% brightness, in paler colors.
+- Every page opens with the selector on its first row, and coming back from a page puts it on the row that opened it.
+- Rebuilt on FruitBasket 0.3.7.
 
 ## What's new in 2.1.3
 
@@ -212,7 +273,7 @@ These came up in the 2.0 test builds, before this release:
 - Recovers when the Bluetooth controller can't be opened or its handle goes stale.
 - Its own home icon, which the game also shows on the app's notifications.
 - Pictures drawn on the console as they are shown: the Puffco on Home with its lights and the ring of light, the heat
-  screen, the radar, the color wheel, the chart of dabs a day, the profiles' color dots.
+  screen, the radar, the color palette, the chart of dabs a day, the profiles' color dots.
 - A history of dabs a day, with streaks.
 - Any color for a light, not only presets.
 
@@ -240,18 +301,21 @@ GTA VI phone -- FruitBasket (phoned) --UDP-- FruitDabs --USB--> PS5 Bluetooth ch
   link, a forgotten pairing, a controller that is taken away, and both forms a Peak Pro keeps its lights in. AES-128,
   the pairing math and SHA-256 match the published test vectors.
 - On a PC (`make ui-test`): every page against FruitBasket's desktop phone, with the test in the backend's place: the
-  Start rules, a heat cycle, the editor, the color wheel, the lights, the history and the list of Puffcos. It also
+  Start rules, a heat cycle, the editor, the color palette, the PS5's four profiles and their swaps (also cut off halfway),
+  the boost settings, more heat and time during a dab, the charge limit, Ready Mode, My Colors, the lights, the history, the reminders and the list of Puffcos. It also
   draws every state of the moving pictures and checks their BC7 against FruitBasket's decoder.
 - On a PS5 (GTA VI 01.002.001, FruitBasket 0.3.1), with two Peak Pros: scanning, pairing, switching between the two,
   reconnecting, heat cycles that run to their end and ones that are stopped. With the one that keeps its lights in color
   tables also: boost, the L3 shortcuts, saving a profile's name, temperature, time, mood and tempo, the lantern, brightness,
-  stealth mode, renaming, °F / °C, power off, and the notifications.
-- Not tried on a console: a Bluetooth controller that goes away, as it can in rest mode, and setting a color on a Peak Pro
-  that keeps its lights as lamp programs. Both have run in the simulator.
+  stealth mode, renaming, °F / °C, power off, and the notifications. With 3.0: Extra Bright on and back off,
+  +10°F and +10 Sec in the middle of a dab, saving a profile with its boost settings, and Ready Mode set and switched off again.
+- Not tried on a console yet: the new Boost, changing the charge limit, a heat-up started by Ready Mode, the lantern's timer, My Colors,
+  swapping a profile, the cleaning reminder and **Fully Charged**, all new in 3.0; a Bluetooth controller that goes away, as it can in rest mode, and setting a color on a Peak Pro
+  that keeps its lights as lamp programs. All have run in the simulator.
 
 ## Building
 
-Needs FruitBasket's source (v0.3.4) next to this folder as `../FruitBasket`, or `FRUITBASKET` set to it, the
+Needs FruitBasket's source (v0.3.7) next to this folder as `../FruitBasket`, or `FRUITBASKET` set to it, the
 [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) v0.50, clang/lld 18, and Python 3 with numpy and Pillow.
 The emoji are drawn at build time from the Noto Color Emoji font on the build machine (Debian / Ubuntu:
 `fonts-noto-color-emoji` and `unicode-data`).
@@ -264,7 +328,7 @@ make ui-test    the pages' tests, and build/hero/sheet.png
 ```
 
 On Windows, in WSL: `sh wsl-build.sh release` (it looks for the SDK in `/opt/ps5-payload-sdk` and FruitBasket in
-`../fruitbasket-v0.3.4-official`). `build.ps1` runs the same targets in Docker.
+`../fruitbasket-v0.3.7-official`). `build.ps1` runs the same targets in Docker.
 
 ## What is in here
 

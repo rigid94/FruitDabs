@@ -1213,6 +1213,16 @@ int sim_ctrl_link_count(sim *s)
     return n;
 }
 
+bool sim_is_open(sim *s)
+{
+    bool v;
+
+    LOCK(s);
+    v = s->tp_open;
+    UNLOCK(s);
+    return v;
+}
+
 uint32_t sim_ctrl_command_count(sim *s, uint16_t opcode)
 {
     uint32_t n = 0;

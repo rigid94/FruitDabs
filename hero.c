@@ -2,6 +2,7 @@
    of the app's icon (tools/make_icon.py), drawn from the same shapes at a fifth of its size. */
 #include "hero.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* The pictures are made of sines, exponentials and angles, several for every pixel, and the console's math library takes
@@ -186,28 +187,6 @@ static void device(col_t *o, float x, float y, col_t L, const hero_t *h, float l
     k = box(x, y, 109.6f, 4.9f, 106.2f, 111.4f, 2.2f);
     if (k > 0) { float v = 44 + 60 * sstep(108.4f, 106.6f, y); over(o, mul((col_t){ v, v * 1.03f, v * 1.1f }, dim), k * a); }
 }
-
-#ifdef HERO_TOOLS
-/* the home icon: the device with a green light, on a dark ground with the light's glow behind it */
-void pic_icon(uint8_t *rgba, int n) {
-    lattice();
-    const col_t L = { 0, 255, 150 }; const float zoom = 1.22f;
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) {
-            col_t acc = { 0, 0, 0 };
-            for (int s = 0; s < 9; s++) {
-                float u = (x + (s % 3 + 0.5f) / 3) / n, v = (y + (s / 3 + 0.5f) / 3) / n;
-                float hx = 128 + (u - 0.5f) * 256 / zoom, hy = 130 + (v - 0.5f) * 256 / zoom, ex = (hx - 128) / 64, ey = (hy - 168) / 66;
-                col_t o = mix((col_t){ 30, 36, 48 }, (col_t){ 9, 11, 16 }, v);
-                add(&o, L, 0.24f * expf(-(ex * ex + ey * ey)));
-                device(&o, hx, hy, L, NULL, 1, 1, 1, 0, false);
-                add(&acc, o, 1 / 9.0f);
-            }
-            uint8_t *q = rgba + (y * n + x) * 4;
-            q[0] = (uint8_t)clampf(acc.r, 0, 255); q[1] = (uint8_t)clampf(acc.g, 0, 255); q[2] = (uint8_t)clampf(acc.b, 0, 255); q[3] = 255;
-        }
-}
-#endif
 
 /* a small light added over the picture (embers, sparks, bubbles) */
 static void splat(uint8_t *rgba, float x, float y, float rad, col_t c, float amp) {
@@ -396,6 +375,39 @@ static void back_mode(col_t *o, int mode, const hero_t *h, float x, float y, flo
         add(o, C, k * 0.30f * expf(-fmaxf(r - RING_U, 0) / 120) * (1 - sstep(1.0f, 4.2f, s)));
     }
 }
+#ifdef HERO_TOOLS
+/* the home icon: Home at rest with a rainbow mood. The device with its light, the ring, and the backdrop's ribbons and
+   dust, here behind the device too and brighter than on Home, so that they show at the icon's size. */
+void pic_icon(uint8_t *rgba, int n) {
+    lattice();
+    const float t = 4, zoom = 1.13f, wide = 3.3f;            /* t: a moment when the ribbons cross well */
+    hero_t h; memset(&h, 0, sizeof h); h.mode = h.was = HERO_IDLE; h.mood = 1; h.boost = -1; h.since = 9;
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) {
+            col_t acc = { 0, 0, 0 };
+            for (int s = 0; s < 9; s++) {
+                float u = (x + (s % 3 + 0.5f) / 3) / n, v = (y + (s / 3 + 0.5f) / 3) / n;
+                float hx = 128 + (u - 0.5f) * 256 / zoom, hy = 128 + (v - 0.5f) * 256 / zoom, dx = hx - CX, dy = hy - CY, r = sqrtf(dx * dx + dy * dy);
+                float an = atan2f(dx, -dy); if (an < 0) an += TAU;
+                const col_t C = light_at(&h, an / TAU, t);
+                col_t o = mix((col_t){ 14, 13, 24 }, (col_t){ 4, 4, 9 }, v);
+                back_mode(&o, HERO_IDLE, &h, dx * wide, dy * wide * 0.75f, r * wide, C, t, 2.5f);
+                for (int i = 0; i < 26; i++) {
+                    float a1 = hash1(i * 5 + 401), a2 = hash1(i * 5 + 402), a3 = hash1(i * 5 + 403), ex = dx - (a1 - 0.5f) * 220, ey = dy - (a2 - 0.5f) * 220, w = 1.2f + 1.5f * a3;
+                    add(&o, mix(light_at(&h, a1, t), WHITE, 0.55f), 0.9f * a3 * expf(-(ex * ex + ey * ey) / (w * w)));
+                }
+                o = mul(o, 1 - 0.45f * (1 - sstep(RING - 14, RING, r)));
+                add(&o, C, 0.95f * (1 - sstep(1.7f, 3.5f, fabsf(r - RING))) + 0.42f * expf(-fabsf(r - RING) / 7));
+                float out = fmaxf(-fmaxf(inside(hx, hy, GLASS, 4), inside(hx, hy, BASE, 6)), 0);
+                o = mul(o, 1 - 0.55f * expf(-out / 9));            /* (a little darker right round the device) */
+                device(&o, hx, hy, light_at(&h, 0.35f, t), &h, 1, 1.35f, 1, t, false);
+                add(&acc, (col_t){ clampf(o.r, 0, 255), clampf(o.g, 0, 255), clampf(o.b, 0, 255) }, 1 / 9.0f);
+            }
+            uint8_t *q = rgba + (y * n + x) * 4;
+            q[0] = (uint8_t)clampf(acc.r, 0, 255); q[1] = (uint8_t)clampf(acc.g, 0, 255); q[2] = (uint8_t)clampf(acc.b, 0, 255); q[3] = 255;
+        }
+}
+#endif
 static void back_dot(uint8_t *rgba, float x, float y, float rad, col_t c, float amp) {      /* a small light, in layout units */
     const float ux = (float)BACK_UW / BACK_W, uy = (float)BACK_UH / BACK_H;
     if (amp <= 0.01f) return;
@@ -586,26 +598,74 @@ void pic_shapes(uint8_t *out) {
         }
 }
 
-void pic_wheel(uint8_t *rgba, float hue_deg, float sat, const uint8_t rgb[3], double t) {
-    const float R = 106, a = hue_deg * TAU / 360, mx = CX + sinf(a) * sat * R, my = CY - cosf(a) * sat * R;   /* red at the top, clockwise */
-    const float mr = 12, halo = 4 + 2.5f * sinf((float)fmod(t, 60.0) * 3.2f);
-    for (int y = 0; y < HERO_N; y++)
-        for (int x = 0; x < HERO_N; x++) {
-            float dx = x + 0.5f - CX, dy = y + 0.5f - CY, r = sqrtf(dx * dx + dy * dy), cov = clampf(R + 0.5f - r, 0, 1);
-            uint8_t w[3] = { 0, 0, 0 };
-            if (cov > 0) { float hh = atan2f(dx, -dy) * 360 / TAU; hsv_rgb(hh, clampf(r / R, 0, 1), 1, w); }
-            float ex = x + 0.5f - mx, ey = y + 0.5f - my, e = sqrtf(ex * ex + ey * ey);
-            float fill = clampf(mr - 1.5f - e, 0, 1), stroke = clampf(mr + 1.5f - e, 0, 1) - fill;
-            float shade = clampf(mr + 4 - e, 0, 1) * 0.4f, glow = 0.55f * expf(-fmaxf(e - mr, 0) / halo) * (e > mr ? 1 : 0);
-            uint8_t *p = rgba + (y * HERO_N + x) * 4;
-            for (int k = 0; k < 3; k++) {
-                float v = w[k] * cov * (1 - shade) + 255 * glow * (1 - cov * 0.6f);
-                v = v * (1 - stroke) + 255 * stroke;
-                v = v * (1 - fill) + rgb[k] * fill;
-                p[k] = (uint8_t)clampf(v + 0.5f, 0, 255);
-            }
-            p[3] = 255;
+static const struct { const char *name; uint8_t c[3]; } PAL[PAL_COLS] = {
+    { "Red", { 255, 0, 0 } }, { "Orange", { 255, 80, 0 } }, { "Yellow", { 255, 200, 0 } }, { "Lime", { 140, 255, 0 } },
+    { "Green", { 0, 255, 0 } }, { "Teal", { 0, 255, 140 } }, { "Cyan", { 0, 200, 255 } }, { "Azure", { 0, 90, 255 } },
+    { "Blue", { 0, 0, 255 } }, { "Purple", { 128, 0, 255 } }, { "Pink", { 255, 0, 160 } } };
+static const char *const PAL_KIND[PAL_ROWS] = { "", "Light ", "Soft ", "Dim ", "Low ", "Faint " };
+
+void pal_rgb(int row, int col, uint8_t rgb[3]) {
+    static const int white[3] = { 0, 90, 153 }, light[3] = { 166, 102, 51 };   /* of 255 */
+    for (int k = 0; k < 3; k++) {
+        int c = PAL[col].c[k];
+        rgb[k] = (uint8_t)(row <= 2 ? c + ((255 - c) * white[row] + 127) / 255 : (c * light[row - 3] + 127) / 255);
+    }
+}
+void pal_name(int row, int col, char *out, size_t n) {
+    snprintf(out, n, "%s%s", PAL_KIND[row], PAL[col].name);
+}
+bool pal_find(const uint8_t rgb[3], int *row, int *col) {
+    for (int r = 0; r < PAL_ROWS; r++) for (int c = 0; c < PAL_COLS; c++) {
+        uint8_t p[3]; pal_rgb(r, c, p);
+        if (!memcmp(p, rgb, 3)) { *row = r; *col = c; return true; }
+    }
+    return false;
+}
+
+/* how far (x, y) is outside a w x h box with round corners around the origin, in units */
+static float box_dist(float x, float y, float w, float h, float r) {
+    float qx = fabsf(x) - w / 2 + r, qy = fabsf(y) - h / 2 + r, ox = fmaxf(qx, 0), oy = fmaxf(qy, 0);
+    return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0) - r;
+}
+
+void pic_palette(uint8_t *rgba, float col, float row, float on, const uint8_t rgb[3], const uint8_t (*mine)[3], int n) {
+    const float gw = PAL_COLS * PAL_W * PAL_SX, gh = PAL_ROWS * PAL_H * PAL_SY, mid = PAL_X * PAL_SX + gw / 2;
+    const float cx = (PAL_X + (col + 0.5f) * PAL_W) * PAL_SX, cy = (PAL_Y + (row + 0.5f) * PAL_H + PAL_GAP * clampf(row - (PAL_ROWS - 1), 0, 1)) * PAL_SY;
+    const int my = PAL_Y + PAL_ROWS * PAL_H + PAL_GAP;               /* the top of the user's row */
+    const float fw = PAL_W * PAL_SX + 10, fh = PAL_H * PAL_SY + 10, line = 8, aa = 2.6f;       /* the frame: a little over its colour */
+    uint8_t cell[PAL_ROWS][PAL_COLS][3];
+    for (int r = 0; r < PAL_ROWS; r++) for (int c = 0; c < PAL_COLS; c++) pal_rgb(r, c, cell[r][c]);
+    for (int y = 0; y < HERO_N; y++) for (int x = 0; x < HERO_N; x++) {
+        float X = (x + 0.5f) * PAL_SX, Y = (y + 0.5f) * PAL_SY, v[3] = { 0, 0, 0 };
+        uint8_t *p = rgba + (y * HERO_N + x) * 4;
+        int c = (x - PAL_X) / PAL_W, r = (y - PAL_Y) / PAL_H;
+        if (x >= PAL_X && y >= PAL_Y && c < PAL_COLS && r < PAL_ROWS) {
+            float a = clampf(0.5f - box_dist(X - mid, Y - (PAL_Y * PAL_SY + gh / 2), gw, gh, 18) / aa, 0, 1);
+            for (int k = 0; k < 3; k++) v[k] = cell[r][c][k] * a;
+        } else if (x >= PAL_X && c < PAL_COLS && y >= my && y < my + PAL_H) {      /* each of the user's in a box of its own */
+            float bx = X - (PAL_X + (c + 0.5f) * PAL_W) * PAL_SX, by = Y - (my + PAL_H / 2.0f) * PAL_SY;
+            float a = clampf(0.5f - box_dist(bx, by, PAL_W * PAL_SX - 8, PAL_H * PAL_SY - 6, 12) / aa, 0, 1);
+            float plus = c != n ? 0 : clampf(0.5f - fminf(fmaxf(fabsf(bx) - 11, fabsf(by) - 2), fmaxf(fabsf(by) - 11, fabsf(bx) - 2)) / aa, 0, 1);
+            for (int k = 0; k < 3; k++) v[k] = c < n ? mine[c][k] * a : 44 * a + (150 - 44) * plus;
+        } else if (y >= 4 && y < 36) {                                /* the bar: the colour chosen */
+            float a = clampf(0.5f - box_dist(X - mid, Y - 40, gw, 64, 18) / aa, 0, 1);
+            for (int k = 0; k < 3; k++) v[k] = rgb[k] * a;
         }
+        if (on > 0) {
+            float d = box_dist(X - cx, Y - cy, fw, fh, 12);
+            if (d < line + 14) {
+                float shade = clampf(1 - (d - line) / 12, 0, 1) * 0.55f * on, in = clampf(0.5f - d / aa, 0, 1) * on;
+                float frame = clampf(0.5f - (d - line) / aa, 0, 1) * on;
+                for (int k = 0; k < 3; k++) {
+                    v[k] *= 1 - shade;
+                    v[k] += (255 - v[k]) * frame;
+                    v[k] += (rgb[k] - v[k]) * in;
+                }
+            }
+        }
+        for (int k = 0; k < 3; k++) p[k] = (uint8_t)clampf(v[k] + 0.5f, 0, 255);
+        p[3] = 255;
+    }
 }
 
 void pic_chart(uint8_t *rgba, const int *vals, int n, float avg, float grow) {

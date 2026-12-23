@@ -7,11 +7,12 @@
    The numbers are labels over it (layout.py), so they stay sharp. Outside the ring it is see-through: behind it, over
    the phone's whole width, is the backdrop (256 x 128, two tiles side by side), which moves in its own way at rest
    (slow ribbons of light), while it heats (heat and embers rising) and at temperature (clouds and waves off the ring).
-   Also: the profiles' colour dots, the colour wheel and the chart of dabs a day. */
+   Also: the profiles' colour dots, the colour palette and the chart of dabs a day. */
 #ifndef FRUITDABS_HERO_H
 #define FRUITDABS_HERO_H
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #define HERO_N    256
 #define HERO_BC7  (HERO_N * HERO_N)        /* bytes of a 256 x 256 BC7 picture (16 bytes per 4 x 4 block) */
@@ -57,9 +58,25 @@ void pic_dot(const uint8_t rgb[3], bool ring, uint8_t *out);
 /* a square, a circle and a cross, white on transparency, three across in a TILE_N picture that is shown three times
    as wide as it is high (the shortcuts' buttons) */
 void pic_shapes(uint8_t *out);
-/* the colour wheel (HERO_N x HERO_N on black): hue around it, white in the middle; a marker at (hue, sat) filled with
-   rgb, the colour as it will be sent; t makes the marker's halo breathe */
-void pic_wheel(uint8_t *rgba, float hue_deg, float sat, const uint8_t rgb[3], double t);
+/* the palette: PAL_ROWS x PAL_COLS colours. The top row has the presets (peak_colour_value) but White, and two more;
+   under it two rows of the same mixed with white, then three with less light */
+#define PAL_COLS 11
+#define PAL_ROWS 6
+#define PAL_MINE PAL_ROWS                                          /* the row under them: the user's own colours */
+void pal_rgb(int row, int col, uint8_t rgb[3]);
+void pal_name(int row, int col, char *out, size_t n);              /* "Teal", "Light Teal", "Dim Teal" */
+bool pal_find(const uint8_t rgb[3], int *row, int *col);           /* the place of exactly this colour */
+/* its picture (HERO_N x HERO_N on black, shown PAL_SX x PAL_SY units a pixel): a bar in rgb, the colour chosen, over the
+   colours, and under them the user's own n, with the places still free; the one at (col, row), which may lie between
+   two, stands out in a white frame while on > 0 */
+#define PAL_X 7                                                    /* layout.py's color() has the same numbers */
+#define PAL_Y 48
+#define PAL_W 22
+#define PAL_H 27
+#define PAL_GAP 8                                                  /* between the palette and the user's row */
+#define PAL_SX 3.2f
+#define PAL_SY 2.0f
+void pic_palette(uint8_t *rgba, float col, float row, float on, const uint8_t rgb[3], const uint8_t (*mine)[3], int n);
 /* the chart into the top half of a HERO_N frame (256 x 128): n bars of vals (dabs a day, oldest first, the last one
    today), a dashed line at avg (<= 0: none); grow 0..1 raises the bars (they come up one after another) */
 void pic_chart(uint8_t *rgba, const int *vals, int n, float avg, float grow);

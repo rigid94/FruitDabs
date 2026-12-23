@@ -1,10 +1,10 @@
 # python3 tools/hero_sheet.py <dir of build/host/hero_preview's files> <out.png>: its pictures on one sheet, and a check
-# of the BC7 encoder against FruitBasket's decoder (FRUITBASKET: its source, by default ../fruitbasket-v0.3.4-official).
+# of the BC7 encoder against FruitBasket's decoder (FRUITBASKET: its source, by default ../fruitbasket-v0.3.7-official).
 import glob, os, sys
 import numpy as np
 from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '..', '..', 'fruitbasket-v0.3.4-official'), 'sdk', 'layout'))
+sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '..', '..', 'fruitbasket-v0.3.7-official'), 'sdk', 'layout'))
 from phonekit import picture
 d, out = sys.argv[1], sys.argv[2]
 def raw(f): return np.frombuffer(open(f, 'rb').read(), np.uint8).reshape(256, 256, 4)
@@ -19,7 +19,7 @@ b = dec(os.path.join(d, 'hero_06.bc7'), 256); a = raw(frames[6])
 err = np.abs(b[:, :, :3].astype(int) * b[:, :, 3:] // 255 - a[:, :, :3].astype(int) * a[:, :, 3:] // 255)
 print('BC7 against the frame: mean error %.2f, worst %d, alpha in the middle %d' % (err.mean(), err.max(), b[128, 128, 3]))
 z = Image.new('RGBA', (256, 256), (0, 70, 90, 255)); z.alpha_composite(Image.fromarray(b)); tiles.append(z.convert('RGB'))   # (over a plain color: its edges)
-tiles.append(Image.fromarray(raw(os.path.join(d, 'wheel.rgba'))[:, :, :3]))
+tiles.append(Image.fromarray(raw(os.path.join(d, 'palette.rgba'))[:, :, :3]))
 for f in ('chart.rgba', 'chart_half.rgba'): tiles.append(Image.fromarray(raw(os.path.join(d, f))[:, :, :3]))
 for f in ('dot_ring.bc7', 'dot.bc7'):
     t = Image.fromarray(dec(os.path.join(d, f), 128)); bg = Image.new('RGBA', (256, 256), (17, 19, 24, 255)); bg.alpha_composite(t, (64, 64)); tiles.append(bg.convert('RGB'))

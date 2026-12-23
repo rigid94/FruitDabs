@@ -27,6 +27,16 @@ static const char P_DABS_OTHER[] = "/p/app/info/dtot";
 static const char P_LANTERN[] = "/p/app/ltrn/cmd";
 static const char P_BRIGHTNESS[] = "/u/app/ui/lbrt";
 static const char P_STEALTH[] = "/u/app/ui/stlm";
+static const char P_ELAPSED[] = "/p/app/stat/elap";
+static const char P_TOTAL[] = "/p/app/stat/tott";
+static const char P_ADD_HEAT[] = "/p/app/tmpo";
+static const char P_ADD_TIME[] = "/p/app/timo";
+static const char P_DABS_LEFT[] = "/p/app/info/drem";
+static const char P_TO_FULL[] = "/p/bat/chg/etf";
+static const char P_LIMIT[] = "/u/bat/msoc";
+static const char P_READY_MODE[] = "/u/app/rdym/hc";
+static const char P_LANTERN_TIME[] = "/p/app/ltrn/time";
+static const char P_LANTERN_LEFT[] = "/p/app/ltrn/remt";
 
 /* ---- what is polled ---------------------------------------------------------- */
 
@@ -205,6 +215,79 @@ static int read_chamber(peak_lorax *lx, peak_snapshot *s)
     return poll_byte(lx, s, P_CHAMBER, PEAK_HAVE_CHAMBER, &s->chamber);
 }
 
+static int read_dabs_left(peak_lorax *lx, peak_snapshot *s)
+{
+    float v = 0;
+    int rc = peak_lorax_read_float(lx, P_DABS_LEFT, &v);
+
+    if (rc == 0 && v >= 0.0f && v < 1000.0f) { /* (false for a NaN) */
+        s->dabs_left = v;
+        s->have |= PEAK_HAVE_DABS_LEFT;
+    }
+    return rc;
+}
+
+static int read_to_full(peak_lorax *lx, peak_snapshot *s)
+{
+    float v = 0;
+    int rc;
+
+    if (!peak_has(s, PEAK_HAVE_CHARGE) || s->charge > PEAK_CHARGE_TOPPING_UP) {
+        s->to_full = 0.0f;
+        return 0;
+    }
+    rc = peak_lorax_read_float(lx, P_TO_FULL, &v);
+    if (rc == 0) {
+        s->to_full = v > 0.0f && v < 86400.0f ? v : 0.0f;
+        s->have |= PEAK_HAVE_TO_FULL;
+    }
+    return rc;
+}
+
+int peak_read_charge_limit(peak_lorax *lx, peak_snapshot *s)
+{
+    float v = 0;
+    int rc = peak_lorax_read_float(lx, P_LIMIT, &v);
+
+    if (rc != 0)
+        return rc;
+    if (!peak_has(s, PEAK_HAVE_CHARGE_LIMIT) || v != s->charge_limit)
+        peak_note(lx->log, "%s: %.3f", P_LIMIT, (double)v);
+    if (!(v >= 10.0f && v <= 100.5f)) /* not percent: hands off */
+        return PEAK_ERR_VALUE;
+    s->charge_limit = v;
+    s->have |= PEAK_HAVE_CHARGE_LIMIT;
+    return 0;
+}
+
+int peak_read_ready_mode(peak_lorax *lx, peak_snapshot *s)
+{
+    float v = 0;
+    int rc = peak_lorax_read_float(lx, P_READY_MODE, &v);
+
+    if (rc != 0)
+        return rc;
+    if (!(v > -100.0f && v < 100.0f))
+        return PEAK_ERR_VALUE;
+    s->ready_mode = v > -0.5f && v < PEAK_PROFILES - 0.5f ? (int8_t)(v + 0.5f) : -1;
+    s->have |= PEAK_HAVE_READY_MODE;
+    return 0;
+}
+
+int peak_read_cycle(peak_lorax *lx, float *elapsed, float *total)
+{
+    int rc = peak_lorax_read_float(lx, P_TOTAL, total);
+
+    if (rc == 0) /* second: it is the one that moves */
+        rc = peak_lorax_read_float(lx, P_ELAPSED, elapsed);
+    return rc;
+}
+
+int peak_read_lantern_left(peak_lorax *lx, float *seconds)
+{
+    return peak_lorax_read_float(lx, P_LANTERN_LEFT, seconds);
+}
+
 typedef int (*read_fn)(peak_lorax *lx, peak_snapshot *s);
 
 static int read_list(peak_lorax *lx, peak_snapshot *s, const read_fn *list, size_t n)
@@ -243,6 +326,7 @@ int peak_poll_full_rest(peak_lorax *lx, peak_snapshot *s)
         read_heater,    read_target,    read_battery,      read_charge,
         peak_read_selected, read_used_temp, read_used_time, read_used_name,
         peak_read_stealth,  read_chamber,   read_dabs,      peak_read_brightness,
+        read_dabs_left,     read_to_full,   peak_read_charge_limit, peak_read_ready_mode,
     };
 
     return read_list(lx, s, list, sizeof list / sizeof list[0]);
@@ -317,6 +401,48 @@ int peak_write_brightness(peak_lorax *lx, const uint8_t v[4])
     return peak_lorax_write(lx, P_BRIGHTNESS, 0, v, 4);
 }
 
+static int write_float(peak_lorax *lx, const char *path, float v)
+{
+    uint8_t raw[4];
+
+    if (!peak_finite((double)v))
+        return BT_ERR_PARAM;
+    peak_wr_float(raw, v);
+    return peak_lorax_write(lx, path, 0, raw, 4);
+}
+
+static int add_once(peak_lorax *lx, const char *path, float v)
+{
+    uint8_t raw[4];
+
+    if (!(v > 0.0f && v < 1000.0f))
+        return BT_ERR_PARAM;
+    peak_wr_float(raw, v);
+    return peak_lorax_write_once(lx, path, raw, 4);
+}
+
+int peak_add_heat(peak_lorax *lx, float celsius) { return add_once(lx, P_ADD_HEAT, celsius); }
+int peak_add_time(peak_lorax *lx, float seconds) { return add_once(lx, P_ADD_TIME, seconds); }
+
+int peak_write_lantern_time(peak_lorax *lx, float seconds)
+{
+    return seconds > 0.0f ? write_float(lx, P_LANTERN_TIME, seconds) : BT_ERR_PARAM;
+}
+
+int peak_write_charge_limit(peak_lorax *lx, float percent)
+{
+    if (!(percent >= PEAK_LIMIT_MIN && percent <= 100.0f))
+        return BT_ERR_PARAM;
+    return write_float(lx, P_LIMIT, percent);
+}
+
+int peak_write_ready_mode(peak_lorax *lx, int n)
+{
+    if (n < -1 || n >= PEAK_PROFILES)
+        return BT_ERR_PARAM;
+    return write_float(lx, P_READY_MODE, (float)n);
+}
+
 /* ---- stored profiles ------------------------------------------------------------------ */
 
 #define PROFILE_PATH 24
@@ -385,4 +511,39 @@ int peak_write_profile_temp(peak_lorax *lx, int n, float celsius)
 int peak_write_profile_time(peak_lorax *lx, int n, float seconds)
 {
     return write_clamped(lx, n, "time", seconds, PEAK_TIME_MIN_S, PEAK_TIME_MAX_S);
+}
+
+int peak_read_boost(peak_lorax *lx, int n, peak_profile *p)
+{
+    char path[PROFILE_PATH];
+    float temp = 0, time = 0;
+    int rc;
+
+    if (!profile_path(path, n, "btmp"))
+        return BT_ERR_PARAM;
+    rc = peak_lorax_read_float(lx, path, &temp);
+    if (rc == 0) {
+        profile_path(path, n, "btim");
+        rc = peak_lorax_read_float(lx, path, &time);
+    }
+    if (rc < 0 && rc != PEAK_ERR_VALUE && rc != BT_ERR_PROTOCOL)
+        return rc; /* no answer: not known */
+    /* written so that a NaN fails too */
+    p->has_boost = rc == 0 && temp >= 0.0f && temp < 100.0f && time >= 0.0f && time < 600.0f;
+    p->no_boost = !p->has_boost;
+    p->boost_temp = p->has_boost ? temp : 0;
+    p->boost_time = p->has_boost ? time : 0;
+    return 0;
+}
+
+int peak_write_boost(peak_lorax *lx, int n, float celsius, float seconds)
+{
+    int rc;
+
+    if (celsius != celsius || seconds != seconds)
+        return BT_ERR_PARAM;
+    rc = write_clamped(lx, n, "btmp", celsius, PEAK_BOOST_TEMP_MIN_C, PEAK_BOOST_TEMP_MAX_C);
+    if (rc == 0)
+        rc = write_clamped(lx, n, "btim", seconds, PEAK_BOOST_TIME_MIN_S, PEAK_BOOST_TIME_MAX_S);
+    return rc;
 }

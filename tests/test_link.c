@@ -693,7 +693,7 @@ static int runs_under_loss(unsigned percent, int *polls)
                 continue;
             good++;
             memset(&b.snap, 0, sizeof b.snap);
-            if (bench_poll(&b) == 0 && b.snap.have == 0x1FFF)
+            if (bench_poll(&b) == 0 && b.snap.have == 0x1BFFF)
                 (*polls)++;
             peak_mode_command(&b.link.lorax, PEAK_MODE_START);
             peak_mode_command(&b.link.lorax, PEAK_MODE_ABORT);

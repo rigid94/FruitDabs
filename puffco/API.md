@@ -73,15 +73,17 @@ After starting, the worker goes back to the device in use if there is one. With 
 
 ```c
 typedef struct peak_host {
-    void *arg;                                  /* handed to both functions */
+    void *arg;                                  /* handed to all of them */
     void (*log)(void *arg, const char *line);   /* the app's log, one line without a line break */
     double (*clock)(void *arg);                 /* the clock the pages' tick receives, in seconds */
+    int (*take_chip)(void *arg, char *who, size_t cap);  /* may we have the Bluetooth chip? */
+    void (*give_chip)(void *arg);               /* it is closed, others may have it */
     const char *folder;                         /* the app's folder */
     const char *app;                            /* name and version, for bt.log */
 } peak_host;
 ```
 
-- **`log` and `clock` are called from the worker's thread.** The host's log call is safe for that. Give `clock` only a
+- **All of them are called from the worker's thread.** The host's log call is safe for that. Give `clock` only a
   function that is safe there too.
 - `clock` is used for one thing, `cycle_start`, so that the pages can subtract it from their own time. It must be the
   same clock as the tick's. Without it `cycle_start` is on the transport's clock, which is no use to the pages.
@@ -89,6 +91,11 @@ typedef struct peak_host {
   `bt.log` (`PEAK_LOG_FILE`: every Bluetooth step; moved to `bt.old.log` at a start when over 2 MB). For a moment there
   is a temporary file while the first is being replaced. It touches nothing else there, reads no setting, and migrates
   nothing. Without a folder nothing is kept and each start begins with no remembered device.
+- `take_chip` and `give_chip` share the chip with other apps. The worker asks before it opens the chip: 0, it is ours; 1,
+  another app has it, whose name goes to `who`; negative, nobody can say, and the chip is used all the same and never given
+  back. While it is someone else's the worker opens nothing and asks again every 2 s without end. It closes the chip and
+  gives it back when nothing needs it: not connected, no try due within 5 s, and no list waiting for a choice (60 s at
+  most); and at the session's end. Both NULL: the chip is always ours and stays open once opened.
 - Any pointer may be NULL.
 
 ## 5. Threads
@@ -100,7 +107,7 @@ typedef struct peak_host {
 - `peak_session_new`, the start calls and `peak_session_end` belong to one thread, with nobody else using the session.
 - `peak_take` and `peak_publish` are for tests without a worker. With a worker running they take its commands away and
   are overwritten by it.
-- The worker calls nothing of the host's except `log` and `clock`.
+- The worker calls nothing of the host's except the hooks of section 4.
 
 ## 6. The snapshot
 
@@ -112,6 +119,7 @@ the snapshot differs.
 | `change` | change counter | |
 | `link` | `PEAK_LINK_IDLE`, `PEAK_LINK_BUSY` (scanning or connecting), `PEAK_LINK_ONLINE` | idle |
 | `status` | text, up to 63 bytes | `""`: show a starting text |
+| `in_use_by` | the app that has the chip while the worker waits for it, up to 31 bytes, cleaned | `""`: not waiting |
 | `name` | UTF-8, up to 47 bytes, cleaned | `""`: no Puffco yet |
 | `firmware` | up to 15 bytes, such as `AR` | `""` |
 | `address` | 6 bytes, least significant first | valid while `name` is set |
@@ -129,8 +137,16 @@ the snapshot differs.
 | `dabs_base` | this session's dabs are `dabs - dabs_base` | `dabs_base_valid` |
 | `lantern` | on or off | false |
 | `cycle_start` | host clock, seconds: when "at temperature" began | 0: no cycle at temperature |
-| `cycle_length` | seconds, without boosts | 0: unknown |
+| `cycle_length` | seconds, with whatever was added | 0: unknown |
+| `cycle_told` | both are the device's own count; else an estimate: the profile's time from the moment it was seen at temperature, plus the time added here | false |
+| `dabs_left` | on this charge, the device's own guess | `PEAK_HAVE_DABS_LEFT` |
+| `to_full` | seconds until it is charged; 0: not charging, or it does not say | `PEAK_HAVE_TO_FULL` |
+| `charge_limit` | percent at which charging stops | `PEAK_HAVE_CHARGE_LIMIT` |
+| `ready_mode` | 0 to 3: the profile that starts by itself when the device is lifted off its Power Dock; -1: off | `PEAK_HAVE_READY_MODE` |
+| `lantern_left` | seconds until the lantern goes out by itself | 0: it does not say |
+| `extra_bright` | the lights were given paler colours; `lights[]` has the ones chosen | false |
 | `profiles[4]` | `name`, `temp` (°C), `time` (s) | `.valid` |
+| `profiles[4]` | `boost_temp` (°C added), `boost_time` (s added) | `.has_boost`; `.no_boost`: the device has no such setting |
 | `lights[5]` | profiles 0 to 3, then `PEAK_LIGHT_LANTERN`; see below | `.readable` |
 | `pair_failed` | true while the last attempt is one that failed as it does when the device is not in pairing mode; cleared by the next attempt | false |
 | `offer`, `found_count`, `found[6]` | counter; the last scan's list, strongest first | count 0 |
@@ -141,7 +157,7 @@ the snapshot differs.
   The bits, `profiles[].valid`, `lights[].readable` and the two cycle fields start afresh with every connection and after
   a forget.
 - **After a drop the last values stay in the snapshot.** Hide them by `link`.
-- The profiles and lights are read one at a time after the connection, so they arrive over the first seconds. Each one
+- The profiles, then the lights, then the boost settings are read one at a time after the connection, so they arrive over the first seconds. Each one
   moves the change counter.
 
 **A light:** `colour` (the first colour it plays), `steady` (all the same), `played` (1 to 32 colours; 0: it holds no run
@@ -173,11 +189,17 @@ return false, and drop it, when 16 are waiting or the kind is not one of these.
 | `PEAK_CMD_CONNECT` | | The device in use, else scan and take it if there is exactly one, offer if there are more. When online it reconnects. |
 | `PEAK_CMD_DISCONNECT` | | And stay disconnected. |
 | `PEAK_CMD_FORGET` | | Forget the device in use and its key. Ask twice before. |
-| `PEAK_CMD_START` `_BOOST` `_STOP` | | The heat cycle. |
+| `PEAK_CMD_START` `_BOOST` `_STOP` | | The heat cycle. A boost adds the heat and time the profile in use says, only at temperature; on a device without those settings, or that refuses them, it is the button's own boost. |
+| `PEAK_CMD_ADD_HEAT` | `temp`, °C | Onto the cycle that runs, only at temperature, to `PEAK_HOTTEST_C` at most. Sent once, never again if the answer is lost. |
+| `PEAK_CMD_ADD_TIME` | `time`, seconds | The same. |
 | `PEAK_CMD_SELECT` | `profile` 0 to 3 | Make it the profile in use. |
 | `PEAK_CMD_STEALTH` | | Toggle, from the last value read. |
 | `PEAK_CMD_BRIGHTER` `_DIMMER` | | Up or down by 51, between 13 and 255, all four lights. |
-| `PEAK_CMD_LANTERN` | | Toggle. |
+| `PEAK_CMD_LANTERN` | `time`, seconds, or 0 | Toggle. On: it goes out after `time`; 0 leaves that to the device. |
+| `PEAK_CMD_LANTERN_TIME` | `time`, seconds from now | For a lantern that is on; else nothing happens. |
+| `PEAK_CMD_CHARGE_LIMIT` | `percent`, `PEAK_LIMIT_MIN` to 100 | |
+| `PEAK_CMD_READY_MODE` | `profile` 0 to 3, or `PEAK_READY_OFF` | The device then heats **by itself** when it is lifted off its Power Dock. |
+| `PEAK_CMD_EXTRA_BRIGHT` | | Toggle. Rewrites all five lights, a few seconds; not while it heats. The colours chosen are kept in `bright.txt`, and come back when it is switched off. |
 | `PEAK_CMD_POWER_OFF` | | Ask twice before. No reconnecting afterwards. |
 | `PEAK_CMD_SAVE` | `profile`, `parts`, and what they name | Below. |
 | `PEAK_CMD_LANTERN_LIGHT` | `colour`, `mood` 0 to 9 | Mood 0: one plain colour. |
@@ -207,6 +229,11 @@ c.mood = PEAK_MOOD_BREATHE;                                      /* never PEAK_M
 peak_post(session, &c);                                          /* PEAK_SAVE_TEMPO: c.tempo */
 ```
 
+Two more parts: `PEAK_SAVE_BOOST` writes `c.boost_temp` and `c.boost_time` (brought into `PEAK_BOOST_TEMP_MIN_C` to `_MAX_C`
+and `PEAK_BOOST_TIME_MIN_S` to `_MAX_S`), and `PEAK_SAVE_RUN` puts a light back colour by colour from `c.run[]` and
+`c.run_count` (1 to 32, stretched to what the light plays), for a run this app did not make. Use it in place of
+`PEAK_SAVE_LIGHT`, not with it.
+
 Temperature and duration are brought into 204.44 to 326.67 °C and 15 to 120 s. The name is cut at a whole character. It
 stops at the first part that fails. If it is the profile in use it is selected again so that the device heats by it.
 
@@ -220,7 +247,7 @@ stops at the first part that fails. If it is the profile in use it is selected a
 - **A lantern command** has no counter: compare `lights[PEAK_LIGHT_LANTERN]` with what was asked for. It may equal what
   was there before (a refusal while heating changes nothing but the status), so keep the time limit the pages have.
 - **An offer** always moves `offer` once, with a count of 0 when nothing was found or the scan could not be made. While the
-  chip is still being waited for (up to 30 s) it does not move yet.
+  chip is still being waited for (up to 30 s, or for as long as `in_use_by` names another app) it does not move yet.
 - A start is followed by a reading of the state at once, so the pages see the preheat within a fraction of a second.
 - Everything else shows in its field and in `status`.
 
@@ -234,7 +261,7 @@ Shown as they are. They are whole sentences in English, at most 63 bytes, withou
 | On the way | `Starting Bluetooth...` `Bluetooth was lost. Opening it again...` `Scanning... Wake the Puffco with its button.` `Connecting...` `Connected. Securing the link...` `Pairing...` `Opening the Puffco's service...` `Unlocking the Puffco...` |
 | Online | `Connected` and `Connected, but not paired for good: it gave no key` |
 | Scan done | `1 Puffco found ...` / `N Puffcos found ...`, `No Puffco among N devices. Wake it and scan again.`, `No Bluetooth device heard at all. Scan again.` |
-| Attempt failed | `Puffco out of reach or asleep. Trying again soon.` (or without the second sentence when it is not retried), `Needs pairing: hold its button 6 s until it pulses blue.`, `That device does not answer like a Peak Pro.`, `The Puffco refused the unlock.`, `Bluetooth is busy. Trying again in 2 s...`, `Bluetooth could not be opened. See bt.log.` |
+| Attempt failed | `Puffco out of reach or asleep. Trying again soon.` (or without the second sentence when it is not retried), `Needs pairing: hold its button 6 s until it pulses blue.`, `That device does not answer like a Peak Pro.`, `The Puffco refused the unlock.`, `Bluetooth is in use by NAME.`, `Bluetooth is busy. Trying again in 2 s...`, `Bluetooth could not be opened. See bt.log.` |
 | Link ended | `Connection lost. Reconnecting in 5 s...` `Powered off.` `Disconnected.` `Puffco forgotten. Scan to pair it again.` |
 | Commands | `Starting...`, then `Heating up.` once its state says so, or `The Puffco did not start heating. Try again.` or `Still in pairing mode. Press its button, then Start.` (`start_failed` goes up by one); `Boosted.` `Stopped.` `Profile N selected.` `Profile N saved.` `Stealth mode on.` `Lantern on.` and so on; failures begin with `Could not`, or say `not saved` or `not set` with the reason |
 
@@ -250,7 +277,7 @@ user. "Needs pairing" is not retried: the user must press something on the devic
 | Name | What it is |
 |---|---|
 | `PEAK_PROFILES` 4, `PEAK_LIGHTS` 5, `PEAK_LIGHT_LANTERN` 4 | counts and the lantern's index |
-| `PEAK_PROFILE_NAME_MAX` 31, `PEAK_DEVICE_NAME_MAX` 47, `PEAK_FIRMWARE_MAX` 15, `PEAK_STATUS_MAX` 63 | bytes, without the end mark; the fields are one longer |
+| `PEAK_PROFILE_NAME_MAX` 31, `PEAK_DEVICE_NAME_MAX` 47, `PEAK_FIRMWARE_MAX` 15, `PEAK_STATUS_MAX` 63, `PEAK_USER_MAX` 31 | bytes, without the end mark; the fields are one longer |
 | `PEAK_RUN_MAX` 32, `PEAK_FOUND_MAX` 6, `PEAK_REMEMBERED_MAX` 4, `PEAK_QUEUE_MAX` 16 | the most colours in a run, found devices, remembered devices, waiting commands |
 | `PEAK_TEMP_MIN_C` `PEAK_TEMP_MAX_C` `PEAK_TIME_MIN_S` `PEAK_TIME_MAX_S` | 400 and 620 °F in Celsius; 15 and 120 s |
 | `PEAK_TEMPO_MIN` 8, `PEAK_TEMPO_MAX` 96, `PEAK_TEMPO_STEP` 4 | what the pages offer; any byte can be written |

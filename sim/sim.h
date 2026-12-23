@@ -87,6 +87,7 @@ void sim_ctrl_leave_creation_pending(sim *s, const uint8_t addr[6], uint8_t addr
 bool sim_ctrl_scanning(sim *s);
 bool sim_ctrl_creating(sim *s);
 int sim_ctrl_link_count(sim *s);
+bool sim_is_open(sim *s); /* the host has the transport open */
 /* How often the host sent this opcode, and the parameters of the last one. */
 uint32_t sim_ctrl_command_count(sim *s, uint16_t opcode);
 size_t sim_ctrl_last_command(sim *s, uint16_t opcode, uint8_t *params, size_t cap);

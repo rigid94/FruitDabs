@@ -29,6 +29,9 @@
 #define RETRY_UNREACHABLE_MS 15000 /* while the device in use does not answer */
 #define RETRY_CONTROLLER_MS 2000  /* while the controller cannot be opened  */
 #define CONTROLLER_RETRIES 15
+#define RETRY_IN_USE_MS 2000 /* while another app has the chip              */
+#define KEEP_CHIP_MS 5000    /* a try this near is worth keeping the chip for */
+#define KEEP_LIST_MS 60000   /* and so is a list somebody is choosing from  */
 #define SAME_BOOT_S 120 /* how far the clock may be set and it is still the same boot */
 #define LEAVE_PAIRING_MS 3000 /* how long it may take to leave pairing mode */
 #define START_PROOF_MS 4000 /* how long after a Start its state may take to say so */
@@ -41,6 +44,8 @@
 #define BRIGHTNESS_UNKNOWN 200
 
 #define LOG_SIZE_MAX (2 * 1024 * 1024)
+
+#define NO_PUFFCO "No Puffco in use. Scan to find yours."
 
 /* What the worker is on its way to. */
 typedef enum { GOAL_NONE, GOAL_OFFER, GOAL_PICK, GOAL_CONNECT } goal_kind;
@@ -86,6 +91,8 @@ struct peak_session {
     uint64_t goal_at;
     peak_found goal_pick;
     int controller_retries;
+    bool has_chip;        /* the host was asked for the chip, and gave it */
+    uint64_t list_until;  /* a list is up and waits for a choice; 0: none */
 
     uint64_t last_fast, last_full;
     bool want_fast, want_full;
@@ -94,9 +101,13 @@ struct peak_session {
     uint64_t start_until; /* a Start went out and its heating is not seen yet; 0: none */
     int state_noted;      /* the last state written to bt.log, -1: none */
     bool lantern_readable;
+    bool cycle_readable;  /* the device tells how far a cycle is */
+    bool cycle_noted;
+    peak_bright bright;
 
     peak_light_map map[PEAK_LIGHTS];
-    uint8_t read_tries[PEAK_PROFILES + PEAK_LIGHTS]; /* left; 0: nothing to read */
+    /* tries left for each profile, light and profile's boost; 0: nothing to read */
+    uint8_t read_tries[2 * PEAK_PROFILES + PEAK_LIGHTS];
 };
 
 /* ---- logs --------------------------------------------------------------------- */
@@ -247,6 +258,9 @@ static void clear_fields(peak_session *ps)
     ps->now.have = 0;
     ps->now.cycle_start = 0.0;
     ps->now.cycle_length = 0.0f;
+    ps->now.cycle_told = false;
+    ps->now.to_full = 0.0f;
+    ps->now.lantern_left = 0.0f;
     memset(ps->now.profiles, 0, sizeof ps->now.profiles);
     memset(ps->now.lights, 0, sizeof ps->now.lights);
     memset(ps->map, 0, sizeof ps->map);
@@ -263,6 +277,8 @@ static void track_cycle(peak_session *ps)
     if (!peak_has(s, PEAK_HAVE_STATE) || s->state != PEAK_STATE_ACTIVE) {
         s->cycle_start = 0.0;
         s->cycle_length = 0.0f;
+        s->cycle_told = false;
+        ps->cycle_noted = false;
         return;
     }
     if (s->cycle_start == 0.0) {
@@ -272,6 +288,39 @@ static void track_cycle(peak_session *ps)
     }
     if (s->cycle_length == 0.0f && peak_has(s, PEAK_HAVE_PROFILE_TIME))
         s->cycle_length = s->profile_time;
+}
+
+/* The device's own count of the cycle, in place of the estimate. What it
+ * says is asked for again at every look, since heat and time can be added. */
+static void ask_cycle(peak_session *ps)
+{
+    peak_snapshot *s = &ps->now;
+    float elapsed = 0, total = 0;
+    double began;
+    int rc;
+
+    if (!ps->cycle_readable || !peak_has(s, PEAK_HAVE_STATE) || s->state != PEAK_STATE_ACTIVE)
+        return;
+    rc = peak_read_cycle(&ps->link.lorax, &elapsed, &total);
+    if (rc > 0 || rc == PEAK_ERR_VALUE) {
+        ps->cycle_readable = false;
+        peak_tell(&ps->log, "the device does not tell how far a cycle is; estimating");
+    }
+    if (rc != 0)
+        return;
+    if (!ps->cycle_noted)
+        peak_note(&ps->log, "cycle: %.1f s of %.1f s", (double)elapsed, (double)total);
+    ps->cycle_noted = true;
+    /* written so that a NaN fails too */
+    if (!(total >= 1.0f && total < 1800.0f && elapsed >= 0.0f && elapsed <= total + 5.0f))
+        return;
+    began = host_now(ps) - (double)elapsed;
+    /* The way there and back takes a moment, now longer, now shorter: the
+     * countdown must not dance with it. */
+    if (!s->cycle_told || s->cycle_start - began > 0.6 || began - s->cycle_start > 0.6)
+        s->cycle_start = began > 0.001 ? began : 0.001;
+    s->cycle_length = total;
+    s->cycle_told = true;
 }
 
 /* Read the operating state and tell the pages at once if it moved. */
@@ -312,6 +361,25 @@ static void poll_lantern(peak_session *ps)
     }
 }
 
+static void poll_lantern_left(peak_session *ps)
+{
+    float left = 0;
+    bool ran = ps->now.lantern_left > 0.0f;
+
+    if (!ps->now.lantern) {
+        ps->now.lantern_left = 0.0f;
+        return;
+    }
+    if (peak_read_lantern_left(&ps->link.lorax, &left) != 0)
+        return;
+    ps->now.lantern_left = left > 0.0f && left < 1e6f ? left : 0.0f;
+    /* A device whose switch cannot be read: its timer has run out, so the lantern is off. */
+    if (ran && left == 0.0f && !ps->lantern_readable) {
+        ps->now.lantern = false;
+        peak_note(&ps->log, "the lantern went out by itself");
+    }
+}
+
 static void poll(peak_session *ps, bool full)
 {
     peak_snapshot *s = &ps->now;
@@ -325,9 +393,13 @@ static void poll(peak_session *ps, bool full)
      * not asked the others: a command may be waiting. */
     if (rc != BT_ERR_TIMEOUT && !peak_link_lost(rc))
         rc = full ? peak_poll_full_rest(&ps->link.lorax, s) : peak_poll_fast_rest(&ps->link.lorax, s);
-    if (full && rc == 0)
+    if (full && rc == 0) {
         poll_lantern(ps);
+        poll_lantern_left(ps);
+    }
     track_cycle(ps);
+    if (rc == 0)
+        ask_cycle(ps);
     if (peak_has(s, PEAK_HAVE_DABS) && (!s->dabs_base_valid || s->dabs < s->dabs_base)) {
         s->dabs_base = s->dabs;
         s->dabs_base_valid = true;
@@ -376,6 +448,12 @@ static int load_profile(peak_session *ps, int n)
     int rc = peak_read_profile(&ps->link.lorax, n, &p);
 
     if (rc == 0) {
+        const peak_profile *was = &ps->now.profiles[n];
+
+        p.has_boost = was->has_boost; /* (read on their own: load_boost) */
+        p.no_boost = was->no_boost;
+        p.boost_temp = was->boost_temp;
+        p.boost_time = was->boost_time;
         ps->now.profiles[n] = p;
         peak_note(&ps->log, "profile %d: \"%s\", %.1f C, %.0f s", n + 1, p.name, (double)p.temp,
                   (double)p.time);
@@ -386,20 +464,60 @@ static int load_profile(peak_session *ps, int n)
     return rc;
 }
 
+/* The run a light stands for in Extra Bright's file: all it plays, or the one colour it has. */
+static int run_length(const peak_light *light) { return light->played ? light->played : 1; }
+
+/* A light that holds just the paler colours Extra Bright made of the ones on
+ * file is shown as those. True if it was. */
+static bool show_chosen(peak_session *ps, int slot, peak_light *light)
+{
+    const peak_bright_device *d = peak_bright_of(&ps->bright, ps->link.peer.address, false);
+    int n = run_length(light);
+
+    if (!d || d->was[slot].n != n)
+        return false;
+    for (int i = 0; i < n; i++)
+        if (!peak_rgb_same(light->played ? light->run[i] : light->colour, peak_brighter(d->was[slot].run[i])))
+            return false;
+    if (light->played)
+        memcpy(light->run, d->was[slot].run, sizeof light->run[0] * (size_t)n);
+    light->colour = d->was[slot].run[0];
+    light->steady = true;
+    for (int i = 1; i < n; i++)
+        if (!peak_rgb_same(d->was[slot].run[i], light->colour))
+            light->steady = false;
+    return true;
+}
+
+static bool save_bright(peak_session *ps)
+{
+    char path[480];
+
+    if (!file_path(ps, PEAK_BRIGHT_FILE, path, sizeof path))
+        return true; /* no folder, no file: it lasts as long as the app */
+    if (peak_bright_save(&ps->bright, path))
+        return true;
+    peak_tell(&ps->log, "the lights' own colors could not be written to %s", path);
+    return false;
+}
+
 static int load_light(peak_session *ps, int slot)
 {
+    bool paler;
     peak_light_map map;
     peak_light light;
     char text[40];
     int rc = peak_light_read(&ps->link.lorax, slot, &light, &map);
 
     if (rc == 0) {
+        paler = show_chosen(ps, slot, &light);
         ps->now.lights[slot] = light;
         ps->map[slot] = map;
-        peak_note(&ps->log, "light %d: %s form, %s, plays %d, %s, tempo %d", slot,
+        peak_note(&ps->log, "light %d: %s form, %s, plays %d, %s, tempo %d, own brightness %d, animation %d%s", slot,
                   map.table ? "table" : "program", peak_colour_text(light.colour, text),
                   light.played, peak_mood_name(peak_light_mood(&light)),
-                  light.has_tempo ? light.tempo : -1);
+                  light.has_tempo ? light.tempo : -1, map.table ? map.head[0] : -1,
+                  map.table ? map.head[2] : -1, paler ? ", extra bright" : "");
         publish(ps);
     } else {
         peak_note(&ps->log, "light %d could not be read: %s", slot, peak_err_text(rc, text));
@@ -412,15 +530,36 @@ static int load_light(peak_session *ps, int slot)
     return rc;
 }
 
-/* Read the next profile or light still missing. False: none is. */
+static int load_boost(peak_session *ps, int n)
+{
+    peak_profile *p = &ps->now.profiles[n];
+    char text[40];
+    int rc = peak_read_boost(&ps->link.lorax, n, p);
+
+    if (rc != 0) {
+        peak_note(&ps->log, "boost %d could not be read: %s", n + 1, peak_err_text(rc, text));
+        return rc;
+    }
+    if (p->has_boost)
+        peak_note(&ps->log, "boost %d: %.1f C, %.0f s more", n + 1, (double)p->boost_temp,
+                  (double)p->boost_time);
+    else
+        peak_note(&ps->log, "boost %d: the device has no settings for it", n + 1);
+    publish(ps);
+    return 0;
+}
+
+/* Read the next profile, light or boost still missing. False: none is. */
 static bool read_one(peak_session *ps)
 {
-    for (int i = 0; i < PEAK_PROFILES + PEAK_LIGHTS; i++) {
+    for (int i = 0; i < 2 * PEAK_PROFILES + PEAK_LIGHTS; i++) {
         int rc;
 
         if (ps->read_tries[i] == 0)
             continue;
-        rc = i < PEAK_PROFILES ? load_profile(ps, i) : load_light(ps, i - PEAK_PROFILES);
+        rc = i < PEAK_PROFILES                 ? load_profile(ps, i)
+             : i < PEAK_PROFILES + PEAK_LIGHTS ? load_light(ps, i - PEAK_PROFILES)
+                                               : load_boost(ps, i - PEAK_PROFILES - PEAK_LIGHTS);
         if (rc == BT_ERR_TIMEOUT)
             ps->read_tries[i]--; /* its answers got lost; it has another go */
         else
@@ -499,8 +638,14 @@ static void on_connected(peak_session *ps)
     ps->start_until = 0;
     ps->state_noted = -1;
     ps->lantern_readable = true;
+    ps->cycle_readable = true;
 
     clear_fields(ps);
+    {
+        const peak_bright_device *d = peak_bright_of(&ps->bright, address, false);
+
+        s->extra_bright = d && d->on;
+    }
     s->link = PEAK_LINK_ONLINE;
     memcpy(s->address, address, 6);
     put_text(s->name, sizeof s->name, "%s", ps->link.name);
@@ -513,7 +658,7 @@ static void on_connected(peak_session *ps)
 
     ps->last_fast = ps->last_full = now;
     ps->want_fast = ps->want_full = true;
-    for (int i = 0; i < PEAK_PROFILES + PEAK_LIGHTS; i++)
+    for (int i = 0; i < 2 * PEAK_PROFILES + PEAK_LIGHTS; i++)
         ps->read_tries[i] = READ_TRIES;
 }
 
@@ -526,6 +671,61 @@ static bool went_for_device_in_use(const peak_session *ps)
     return ps->store.in_use && peak_store_find(&ps->store, p->address, p->address_type) == 0;
 }
 
+/* ---- the chip, shared with other apps ---------------------------------------------------- */
+
+/* Have the chip, or say who has it and look again soon, for as long as it
+ * takes: only the user can end the other app's use of it. */
+static bool take_chip(peak_session *ps)
+{
+    char who[128] = "", name[PEAK_USER_MAX + 1], text[PEAK_STATUS_MAX + 1];
+    int rc;
+
+    if (ps->has_chip || !ps->host.take_chip)
+        return true;
+    rc = ps->host.take_chip(ps->host.arg, who, sizeof who);
+    if (rc != 1) {
+        ps->has_chip = rc == 0;
+        if (rc != 0)
+            peak_note(&ps->log, "nobody can say whether another app has the chip; going on");
+        memset(ps->now.in_use_by, 0, sizeof ps->now.in_use_by);
+        return true;
+    }
+    who[sizeof who - 1] = 0;
+    if (peak_text_clean(name, sizeof name, (const uint8_t *)who, strlen(who)) == 0)
+        snprintf(name, sizeof name, "another app");
+    put_text(ps->now.in_use_by, sizeof ps->now.in_use_by, "%s", name);
+    ps->now.link = PEAK_LINK_IDLE;
+    plan(ps, ps->goal, RETRY_IN_USE_MS);
+    put_text(text, sizeof text, "Bluetooth is in use by %s.", name);
+    if (strcmp(text, ps->now.status) != 0) /* said once, not at every look */
+        status(ps, "%s", text);
+    else
+        publish(ps);
+    return false;
+}
+
+/* Whether there is something to keep the chip for. A device that is out of
+ * reach is not: between two tries for it another app may have its turn. */
+static bool chip_wanted(const peak_session *ps)
+{
+    uint64_t now = bt_now(ps->bt);
+
+    return ps->online || (ps->goal != GOAL_NONE && ps->goal_at <= now + KEEP_CHIP_MS) ||
+           now < ps->list_until;
+}
+
+/* Closed first: whoever is told that the chip is free opens it. */
+static void give_chip(peak_session *ps)
+{
+    if (!ps->has_chip)
+        return;
+    bt_close(ps->bt);
+    ps->has_chip = false;
+    if (ps->host.give_chip)
+        ps->host.give_chip(ps->host.arg);
+    peak_note(&ps->log, "the chip is closed and free for other apps");
+}
+
 static void leave_pairing(peak_session *ps, bool off_too);
 
 static void attempt(peak_session *ps)
@@ -534,6 +734,9 @@ static void attempt(peak_session *ps)
     bool left = ps->link.left_handle >= 0;
     peak_outcome o;
 
+    if (!take_chip(ps))
+        return;
+    ps->list_until = 0;
     /* Read again: the run before this one may have hung up since. */
     if (left)
         ps->link.left_handle = link_left_behind(ps);
@@ -578,6 +781,7 @@ static void attempt(peak_session *ps)
         }
         break;
     case PEAK_CHOICE:
+        ps->list_until = bt_now(ps->bt) + KEEP_LIST_MS;
         if (ps->link.found_count == 1)
             status(ps, "1 Puffco found. Pick it from the list.");
         else
@@ -654,6 +858,7 @@ static void cmd_connection(peak_session *ps, const peak_command *c)
     /* An offer still waiting for the controller is answered now, unless
      * another takes its place. */
     bool unanswered = ps->goal == GOAL_OFFER && c->kind != PEAK_CMD_OFFER;
+    bool waited = ps->now.in_use_by[0] != 0;
 
     if (c->kind == PEAK_CMD_RESUME && ps->online)
         return;
@@ -662,6 +867,8 @@ static void cmd_connection(peak_session *ps, const peak_command *c)
     ps->goal = GOAL_NONE;
     ps->now.pair_failed = false;
     ps->controller_retries = 0;
+    ps->list_until = 0;
+    memset(ps->now.in_use_by, 0, sizeof ps->now.in_use_by);
     if (unanswered)
         publish_offer(ps, true);
 
@@ -679,6 +886,8 @@ static void cmd_connection(peak_session *ps, const peak_command *c)
     case PEAK_CMD_RESUME:
         if (ps->store.in_use)
             plan(ps, GOAL_CONNECT, 0);
+        else if (waited) /* no longer */
+            status(ps, NO_PUFFCO);
         publish(ps);
         break;
     case PEAK_CMD_DISCONNECT:
@@ -841,7 +1050,7 @@ static void cmd_stealth(peak_session *ps)
     status(ps, "Stealth mode %s.", on ? "on" : "off");
 }
 
-static void cmd_lantern(peak_session *ps)
+static void cmd_lantern(peak_session *ps, float seconds)
 {
     bool on = !ps->now.lantern;
     uint8_t reads = on;
@@ -852,6 +1061,9 @@ static void cmd_lantern(peak_session *ps)
         return;
     }
     ps->now.lantern = on;
+    if (on && seconds > 0.0f && peak_write_lantern_time(&ps->link.lorax, seconds) != 0)
+        peak_note(&ps->log, "the lantern's timer was not taken");
+    poll_lantern_left(ps);
     if (ps->lantern_readable && peak_read_lantern(&ps->link.lorax, &reads) == 0 &&
         (reads != 0) != on) {
         /* It can be read, but what it says is not whether the lantern is on. */
@@ -860,6 +1072,166 @@ static void cmd_lantern(peak_session *ps)
                   reads, on);
     }
     status(ps, "Lantern %s.", on ? "on" : "off");
+}
+
+static void cmd_lantern_time(peak_session *ps, float seconds)
+{
+    int rc;
+
+    if (!ps->now.lantern) /* it is given with the switch */
+        return;
+    rc = peak_write_lantern_time(&ps->link.lorax, seconds);
+    if (rc != 0) {
+        failed(ps, "set the lantern's timer", rc);
+        return;
+    }
+    ps->now.lantern_left = 0.0f; /* a new count: a zero right now is not its end */
+    poll_lantern_left(ps);
+    status(ps, "Lantern timer set.");
+}
+
+static void cmd_charge_limit(peak_session *ps, float percent)
+{
+    int rc = peak_write_charge_limit(&ps->link.lorax, percent);
+
+    if (rc != 0) {
+        failed(ps, "set the charge limit", rc);
+        return;
+    }
+    peak_read_charge_limit(&ps->link.lorax, &ps->now); /* what it made of it */
+    status(ps, "Charge limit: %.0f%%.", (double)ps->now.charge_limit);
+}
+
+static void cmd_ready_mode(peak_session *ps, int n)
+{
+    int rc = peak_write_ready_mode(&ps->link.lorax, n);
+
+    if (rc != 0) {
+        failed(ps, "set Ready Mode", rc);
+        return;
+    }
+    peak_read_ready_mode(&ps->link.lorax, &ps->now);
+    if (ps->now.ready_mode < 0)
+        status(ps, "Ready Mode off.");
+    else
+        status(ps, "Ready Mode: profile %d.", ps->now.ready_mode + 1);
+}
+
+/* ---- heat and time onto the cycle that runs -------------------------------------- */
+
+static bool at_temperature(peak_session *ps, const char *what)
+{
+    int rc = poll_state(ps);
+
+    if (rc != 0) {
+        failed(ps, what, rc);
+        return false;
+    }
+    if (ps->now.state == PEAK_STATE_ACTIVE)
+        return true;
+    status(ps, peak_is_heating(ps->now.state) ? "Not at temperature yet." : "Not heating.");
+    return false;
+}
+
+/* What may be added before it is hotter than Puffco's own app would have it. */
+static float heat_room(const peak_session *ps, float celsius)
+{
+    const peak_snapshot *s = &ps->now;
+    float target = peak_has(s, PEAK_HAVE_TARGET) && s->target > 100.0f ? s->target
+                   : peak_has(s, PEAK_HAVE_PROFILE_TEMP)               ? s->profile_temp
+                                                                       : 0.0f;
+    float room = PEAK_HOTTEST_C - target;
+
+    return celsius < room ? celsius : room;
+}
+
+/* An estimated end moves with what was added; the device's own count is read again. */
+static void longer(peak_session *ps, float seconds)
+{
+    if (!ps->now.cycle_told && ps->now.cycle_length > 0.0f)
+        ps->now.cycle_length += seconds;
+    ps->want_full = true; /* the new target with it */
+}
+
+static void cmd_add_heat(peak_session *ps, float celsius)
+{
+    int rc;
+
+    if (!at_temperature(ps, "add heat"))
+        return;
+    peak_poll_fast_rest(&ps->link.lorax, &ps->now); /* presses add up: the target as it is now */
+    celsius = heat_room(ps, celsius);
+    if (celsius < 0.5f) {
+        status(ps, "As hot as it goes.");
+        return;
+    }
+    rc = peak_add_heat(&ps->link.lorax, celsius);
+    ps->want_full = true;
+    if (rc != 0)
+        failed(ps, "add heat", rc);
+    else
+        status(ps, "Heat added.");
+}
+
+static void cmd_add_time(peak_session *ps, float seconds)
+{
+    int rc;
+
+    if (!at_temperature(ps, "add time"))
+        return;
+    rc = peak_add_time(&ps->link.lorax, seconds);
+    if (rc != 0) {
+        failed(ps, "add time", rc);
+        return;
+    }
+    longer(ps, seconds);
+    status(ps, "Time added.");
+}
+
+/* A boost is what the profile in use says it adds, the way Puffco's own app
+ * does it. A device without those settings, or one that refuses them, has the
+ * boost of its own button. */
+static void cmd_boost(peak_session *ps)
+{
+    const peak_snapshot *s = &ps->now;
+    const peak_profile *p = peak_has(s, PEAK_HAVE_PROFILE) && s->profile < PEAK_PROFILES ? &s->profiles[s->profile] : NULL;
+    float heat, time;
+    int rc;
+
+    if (!p || !p->has_boost || (p->boost_temp <= 0.0f && p->boost_time <= 0.0f)) {
+        rc = peak_mode_command(&ps->link.lorax, PEAK_MODE_BOOST);
+        if (rc == 0)
+            status(ps, "Boosted.");
+        else
+            failed(ps, "boost", rc);
+        return;
+    }
+    time = p->boost_time;
+    if (!at_temperature(ps, "boost"))
+        return;
+    peak_poll_fast_rest(&ps->link.lorax, &ps->now);
+    heat = heat_room(ps, p->boost_temp);
+    rc = heat >= 0.5f ? peak_add_heat(&ps->link.lorax, heat) : 0;
+    if (rc > 0) { /* it was refused, so nothing was added yet */
+        peak_note(&ps->log, "boost: the device takes no extra heat; its own boost then");
+        rc = peak_mode_command(&ps->link.lorax, PEAK_MODE_BOOST);
+        time = 0.0f;
+    }
+    if (rc == 0 && time > 0.0f)
+        rc = peak_add_time(&ps->link.lorax, time);
+    ps->want_full = true;
+    if (rc != 0) {
+        failed(ps, "boost", rc);
+        return;
+    }
+    if (heat < 0.5f && time <= 0.0f && p->boost_time <= 0.0f) {
+        status(ps, "As hot as it goes.");
+        return;
+    }
+    if (time > 0.0f)
+        longer(ps, time);
+    peak_tell(&ps->log, "boost: %.1f C, %.0f s more", (double)heat, (double)time);
+    status(ps, "Boosted.");
 }
 
 static void cmd_brightness(peak_session *ps, int by)
@@ -888,6 +1260,106 @@ static void cmd_brightness(peak_session *ps, int by)
 
 /* ---- lights and saves ---------------------------------------------------------------------------- */
 
+/* Put colours on a light: all it plays, or the one it has. */
+static int write_run(peak_session *ps, int slot, const peak_rgb *run, int n)
+{
+    bool steady = true;
+
+    for (int i = 1; i < n; i++)
+        if (!peak_rgb_same(run[i], run[0]))
+            steady = false;
+    if (steady)
+        return peak_light_write_colour(&ps->link.lorax, slot, &ps->map[slot], run[0]);
+    return peak_light_write_run(&ps->link.lorax, slot, &ps->map[slot], run, n);
+}
+
+/* The same with the paler ones, the colours themselves on file first. */
+static int write_brighter(peak_session *ps, int slot, const peak_rgb *run, int n)
+{
+    peak_bright_device *d = peak_bright_of(&ps->bright, ps->link.peer.address, true), was = *d;
+    peak_rgb paler[PEAK_RUN_MAX];
+    int rc;
+
+    d->was[slot].n = (uint8_t)n;
+    memset(d->was[slot].run, 0, sizeof d->was[slot].run);
+    for (int i = 0; i < n; i++) {
+        d->was[slot].run[i] = run[i];
+        paler[i] = peak_brighter(run[i]);
+    }
+    rc = save_bright(ps) ? write_run(ps, slot, paler, n) : BT_ERR_PARAM;
+    if (rc != 0) { /* it still has what it had */
+        *d = was;
+        save_bright(ps);
+    }
+    return rc;
+}
+
+static int put_run(peak_session *ps, int slot, const peak_rgb *run, int n)
+{
+    return ps->now.extra_bright ? write_brighter(ps, slot, run, n) : write_run(ps, slot, run, n);
+}
+
+/* Give every light the paler colours, or its own back. A light that cannot be
+ * read is left alone. */
+static void cmd_extra_bright(peak_session *ps)
+{
+    bool on = !ps->now.extra_bright, all = true;
+    int rc = heating(ps);
+
+    if (rc > 0) {
+        status(ps, "Not now: a heat cycle is running.");
+        return;
+    }
+    if (rc == 0 && on) {
+        peak_bright_of(&ps->bright, ps->link.peer.address, true)->on = true;
+        if (!save_bright(ps)) {
+            status(ps, "Couldn't save on the PS5.");
+            return;
+        }
+        ps->now.extra_bright = true;
+    }
+    if (rc == 0)
+        status(ps, "Changing every light...");
+    for (int slot = 0; rc == 0 && slot < PEAK_LIGHTS; slot++) {
+        const peak_light *l = &ps->now.lights[slot];
+        peak_rgb run[PEAK_RUN_MAX];
+        int n, one = load_light(ps, slot);
+
+        if (one == PEAK_ERR_FORM)
+            continue;
+        n = run_length(l);
+        for (int i = 0; i < n; i++)
+            run[i] = l->played ? l->run[i] : l->colour;
+        if (one == 0)
+            one = on ? write_brighter(ps, slot, run, n) : write_run(ps, slot, run, n);
+        if (one == 0)
+            one = load_light(ps, slot);
+        if (peak_link_lost(one))
+            rc = one;
+        else if (one != 0 && one != PEAK_ERR_NO_RUN)
+            all = false;
+    }
+    if (rc == 0 && all && !on) {
+        peak_bright_device *d = peak_bright_of(&ps->bright, ps->link.peer.address, false);
+
+        if (d) {
+            d->on = false;
+            memset(d->was, 0, sizeof d->was);
+            save_bright(ps);
+        }
+        ps->now.extra_bright = false;
+    }
+    /* The profile in use is a copy; have the device take it again. */
+    if (rc == 0 && peak_has(&ps->now, PEAK_HAVE_PROFILE) && ps->now.profile < PEAK_PROFILES)
+        rc = peak_select_profile(&ps->link.lorax, ps->now.profile);
+    if (rc != 0)
+        failed(ps, "change every light", rc);
+    else if (!all)
+        status(ps, "Some lights did not change.");
+    else
+        status(ps, "Extra Bright %s.", on ? "on" : "off");
+}
+
 /* Put a colour (mood 0) or a mood made from it on a light, and publish what
  * the light then is. */
 static int set_light(peak_session *ps, int slot, peak_rgb colour, int mood)
@@ -902,12 +1374,42 @@ static int set_light(peak_session *ps, int slot, peak_rgb colour, int mood)
         if (rc != 0)
             return rc;
     }
-    if (mood == PEAK_MOOD_OFF)
-        rc = peak_light_write_colour(&ps->link.lorax, slot, &ps->map[slot], colour);
-    else if (!peak_mood_make(mood, colour, run, ps->map[slot].played))
+    if (mood == PEAK_MOOD_OFF) {
+        int n = ps->map[slot].played ? ps->map[slot].played : 1;
+
+        for (int i = 0; i < n; i++)
+            run[i] = colour;
+        rc = put_run(ps, slot, run, n);
+    } else if (!peak_mood_make(mood, colour, run, ps->map[slot].played)) {
         rc = PEAK_ERR_NO_RUN;
-    else
-        rc = peak_light_write_run(&ps->link.lorax, slot, &ps->map[slot], run, ps->map[slot].played);
+    } else {
+        rc = put_run(ps, slot, run, ps->map[slot].played);
+    }
+    if (!peak_link_lost(rc))
+        load_light(ps, slot);
+    return rc;
+}
+
+/* Put colours one by one on a light. One that plays more of them, or fewer,
+ * takes the run stretched or thinned out to its own measure. */
+static int set_run(peak_session *ps, int slot, const peak_rgb *from, int n)
+{
+    peak_rgb run[PEAK_RUN_MAX];
+    int rc, plays;
+
+    if (n < 1 || n > PEAK_RUN_MAX)
+        return BT_ERR_PARAM;
+    if (!ps->map[slot].known) {
+        rc = load_light(ps, slot);
+        if (rc != 0)
+            return rc;
+    }
+    plays = ps->map[slot].played;
+    if (plays < PEAK_MOOD_RUN_MIN)
+        return PEAK_ERR_NO_RUN;
+    for (int i = 0; i < plays; i++)
+        run[i] = from[i * n / plays];
+    rc = put_run(ps, slot, run, plays);
     if (!peak_link_lost(rc))
         load_light(ps, slot);
     return rc;
@@ -941,8 +1443,12 @@ static int write_parts(peak_session *ps, const peak_command *c)
         rc = peak_write_profile_time(lx, c->profile, c->time);
     if (rc == 0 && (c->parts & PEAK_SAVE_LIGHT))
         rc = set_light(ps, c->profile, c->colour, c->mood);
+    if (rc == 0 && (c->parts & PEAK_SAVE_RUN))
+        rc = set_run(ps, c->profile, c->run, c->run_count);
     if (rc == 0 && (c->parts & PEAK_SAVE_TEMPO))
         rc = set_tempo(ps, c->profile, c->tempo);
+    if (rc == 0 && (c->parts & PEAK_SAVE_BOOST))
+        rc = peak_write_boost(lx, c->profile, c->boost_temp, c->boost_time);
     return rc;
 }
 
@@ -976,15 +1482,17 @@ static void cmd_save(peak_session *ps, const peak_command *c)
         save_done(ps, false, "Profile %d not saved: a heat cycle is running.", shown);
         return;
     }
-    peak_tell(&ps->log, "saving profile %d:%s%s%s%s%s", shown,
+    peak_tell(&ps->log, "saving profile %d:%s%s%s%s%s%s", shown,
               c->parts & PEAK_SAVE_NAME ? " name" : "", c->parts & PEAK_SAVE_TEMP ? " temperature" : "",
-              c->parts & PEAK_SAVE_TIME ? " duration" : "", c->parts & PEAK_SAVE_LIGHT ? " light" : "",
-              c->parts & PEAK_SAVE_TEMPO ? " tempo" : "");
+              c->parts & PEAK_SAVE_TIME ? " duration" : "", c->parts & (PEAK_SAVE_LIGHT | PEAK_SAVE_RUN) ? " light" : "",
+              c->parts & PEAK_SAVE_TEMPO ? " tempo" : "", c->parts & PEAK_SAVE_BOOST ? " boost" : "");
     rc = hot < 0 ? hot : write_parts(ps, c);
     if (hot == 0 && !peak_link_lost(rc)) {
         /* Show what the device now holds, all of it or part of it. */
         int back = load_profile(ps, n);
 
+        if (!peak_link_lost(back) && (c->parts & PEAK_SAVE_BOOST))
+            back = load_boost(ps, n);
         if (peak_link_lost(back))
             rc = back;
         /* The profile in use is a copy; have the device take it again. */
@@ -1062,6 +1570,7 @@ static const char *command_name(peak_command_kind k)
         "none",   "offer",     "pick",       "resume", "connect", "disconnect", "forget",
         "start",  "boost",     "stop",       "select", "stealth", "brighter",   "dimmer",
         "lantern", "power off", "save",      "lantern light", "lantern tempo", "rename",
+        "more heat", "more time", "lantern timer", "charge limit", "ready mode", "extra bright",
     };
 
     return (unsigned)k < sizeof names / sizeof names[0] ? names[k] : "?";
@@ -1092,11 +1601,7 @@ static void run_command(peak_session *ps, const struct queued *q)
         cmd_start(ps);
         break;
     case PEAK_CMD_BOOST:
-        rc = peak_mode_command(&ps->link.lorax, PEAK_MODE_BOOST);
-        if (rc == 0)
-            status(ps, "Boosted.");
-        else
-            failed(ps, "boost", rc);
+        cmd_boost(ps);
         break;
     case PEAK_CMD_STOP:
         ps->start_until = 0;
@@ -1124,7 +1629,7 @@ static void run_command(peak_session *ps, const struct queued *q)
         cmd_brightness(ps, -BRIGHTNESS_STEP);
         break;
     case PEAK_CMD_LANTERN:
-        cmd_lantern(ps);
+        cmd_lantern(ps, c->time);
         break;
     case PEAK_CMD_POWER_OFF:
         cmd_power_off(ps);
@@ -1140,6 +1645,24 @@ static void run_command(peak_session *ps, const struct queued *q)
         break;
     case PEAK_CMD_LANTERN_TEMPO:
         cmd_lantern_tempo(ps, c);
+        break;
+    case PEAK_CMD_ADD_HEAT:
+        cmd_add_heat(ps, c->temp);
+        break;
+    case PEAK_CMD_ADD_TIME:
+        cmd_add_time(ps, c->time);
+        break;
+    case PEAK_CMD_LANTERN_TIME:
+        cmd_lantern_time(ps, c->time);
+        break;
+    case PEAK_CMD_CHARGE_LIMIT:
+        cmd_charge_limit(ps, c->percent);
+        break;
+    case PEAK_CMD_READY_MODE:
+        cmd_ready_mode(ps, c->profile < PEAK_PROFILES ? c->profile : -1);
+        break;
+    case PEAK_CMD_EXTRA_BRIGHT:
+        cmd_extra_bright(ps);
         break;
     default:
         break;
@@ -1167,7 +1690,7 @@ bool peak_post(peak_session *ps, const peak_command *cmd)
 {
     bool room;
 
-    if (cmd->kind <= PEAK_CMD_NONE || cmd->kind > PEAK_CMD_RENAME)
+    if (cmd->kind <= PEAK_CMD_NONE || cmd->kind > PEAK_CMD_EXTRA_BRIGHT)
         return false;
     pthread_mutex_lock(&ps->mutex);
     room = ps->queue_count < PEAK_QUEUE_MAX;
@@ -1309,7 +1832,7 @@ static void *worker(void *arg)
     if (ps->store.in_use)
         plan(ps, GOAL_CONNECT, 0);
     else
-        status(ps, "No Puffco in use. Scan to find yours.");
+        status(ps, NO_PUFFCO);
 
     while (!quitting(ps)) {
         struct queued q;
@@ -1323,11 +1846,14 @@ static void *worker(void *arg)
             start_came_to_nothing(ps);
         else if (ps->goal != GOAL_NONE && bt_now(ps->bt) >= ps->goal_at)
             attempt(ps);
+        else if (ps->has_chip && !chip_wanted(ps))
+            give_chip(ps);
         else if (!ps->online || (!poll_if_due(ps) && !read_one(ps)))
             bt_wait(ps->bt, IDLE_WAIT_MS);
     }
     if (ps->online)
         go_offline(ps);
+    give_chip(ps);
     return NULL;
 }
 
@@ -1374,6 +1900,8 @@ int peak_session_start(peak_session *ps, const struct bt_transport *transport)
         peak_tell(&ps->log, "%d remembered Puffcos%s", ps->store.count,
                   there ? "" : " (no usable file)");
     }
+    if (file_path(ps, PEAK_BRIGHT_FILE, path, sizeof path))
+        peak_bright_load(&ps->bright, path);
     peak_link_init(&ps->link, ps->bt, &ps->log, &ps->store);
     ps->link.left_handle = link_left_behind(ps);
     ps->link.arg = ps;
